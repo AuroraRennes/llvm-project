@@ -65,7 +65,8 @@ struct Task {
   } K;
   Span Out;
   Value Val;
-  int SrcReg = -1; // a Store's register; -1: Z
+  int SrcReg = -1;  // a Store's register; -1: Z
+  bool Acc = false; // a Store ORing into the bytes' own tags
 };
 
 // The bytes of memory sum Id at [Lo, Hi) as a term.
@@ -138,7 +139,7 @@ Value FormSerializer::valueOf(const LocSet &Srcs) {
 }
 
 // The memory bytes written, as runs of bytes that all get the same tag
-// (Store).
+// (Store), or each byte its own tag ORed with it.
 void FormSerializer::memoryWrites(const std::map<Loc, Dep> &Deps) {
   ByteList Bytes;
   for (const auto &[L, D] : Deps)
@@ -155,12 +156,34 @@ void FormSerializer::memoryWrites(const std::map<Loc, Dep> &Deps) {
     };
     int64_t C = int64_t(L.Addr.Const);
     Task T;
-    T.K = Task::Store;
-    const Dep &D = *Bytes[I].second;
     size_t End;
-    for (End = I + 1; Next(End) && Bytes[End].second->Srcs == D.Srcs; ++End)
-      ;
-    Value V = valueOf(D.Srcs);
+    // The same sources for every byte of the run, or each byte its own tag
+    // ORed with the same sources (an atomic OR: a store with accumulate).
+    const Dep &D = *Bytes[I].second;
+    auto Others = [&](size_t J) {
+      LocSet S = Bytes[J].second->Srcs;
+      S.erase(Bytes[J].first);
+      return S;
+    };
+    LocSet Srcs = D.Srcs;
+    T.K = Task::Store;
+    // Only with register sources: a read-modify-write of a wider load
+    // (M[a + i] <- M[a .. +8] | X9) reads the same bytes for every byte.
+    T.Acc = D.Srcs.count(L) &&
+            none_of(Others(I), [](const Loc &S) { return S.K == Loc::Mem; });
+    if (T.Acc) {
+      Srcs = Others(I);
+      for (End = I + 1; Next(End) && Bytes[End].second->Srcs.count(
+                                         Bytes[End].first) &&
+                        Others(End) == Srcs;
+           ++End)
+        ;
+    } else {
+      for (End = I + 1; Next(End) && Bytes[End].second->Srcs == D.Srcs;
+           ++End)
+        ;
+    }
+    Value V = valueOf(Srcs);
     if (V.empty())
       T.SrcReg = -1;
     else if (V.Regs.size() == 1 && V.Mems.empty())
@@ -302,7 +325,7 @@ void FormSerializer::emitOr(uint32_t D, const Task &T) {
 
 void FormSerializer::emitStore(const Task &T) {
   uint32_t Src = T.SrcReg >= 0 ? xreg(unsigned(T.SrcReg)) : ZeroField;
-  emitMem(word::KindStore, Src, false, T.Out);
+  emitMem(word::KindStore, Src, T.Acc, T.Out);
 }
 
 void FormSerializer::emit(int I) {
