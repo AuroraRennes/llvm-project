@@ -22,6 +22,7 @@
 #include "llvm/CodeGen/MIRYamlMapping.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
+#include "llvm/CodeGen/MachineOperand.h"
 #include "llvm/IR/Function.h"
 #include "llvm/MC/MCLinkerOptimizationHint.h"
 #include "llvm/MC/MCSymbol.h"
@@ -55,7 +56,7 @@ enum class SignReturnAddress {
 //                         channel order (twice for an stp)
 //      (6) EndsInWaypoint: the last instruction is a branch, call, return or
 //                         isb, for which the trace emits an atom
-//      (7) Words:         the binary annotations instead of the text
+//      (7) Words, Lo12Fixups: the binary annotations instead of the text
 //                         (-hbng-annot-format=binary)
 struct HBNGAnnotationInfo {
   MCSymbol *BBSymbol;
@@ -64,8 +65,19 @@ struct HBNGAnnotationInfo {
   unsigned NumInstrs = 0;
   std::vector<unsigned> SendIndices;
   bool EndsInWaypoint = false;
+
+  // A LO12 extension word: the linker writes into it the low 12 bits of the
+  // symbol its instruction's offset names. Sym is resolved by the AsmPrinter.
+  struct Lo12Fixup {
+    unsigned Word;
+    MachineOperand Operand;
+    const char *Reloc;
+    MCSymbol *Sym = nullptr;
+    int64_t Addend = 0;
+  };
   bool Binary = false;
   std::vector<uint32_t> Words;
+  std::vector<Lo12Fixup> Lo12Fixups;
 };
 
 /// AArch64FunctionInfo - This class is derived from MachineFunctionInfo and

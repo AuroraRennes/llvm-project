@@ -26,6 +26,7 @@
 #include "llvm/Support/raw_ostream.h"
 #include "MCTargetDesc/AArch64AddressingModes.h"
 #include "MCTargetDesc/AArch64MCTargetDesc.h"
+#include "Utils/AArch64BaseInfo.h"
 
 using namespace llvm;
 
@@ -58,6 +59,15 @@ struct BlockWords {
   std::vector<std::string> Failed;
 };
 } // namespace
+
+// The symbol operand whose low 12 bits an instruction adds to an address.
+static const MachineOperand *lo12Operand(const MachineInstr &MI) {
+  for (const MachineOperand &MO : MI.operands())
+    if (MO.isGlobal() || MO.isSymbol() || MO.isCPI() || MO.isJTI() ||
+        MO.isBlockAddress() || MO.isMCSymbol())
+      return &MO;
+  return nullptr;
+}
 
 static bool serializeForms(hbng::TermPool &Pool, ArrayRef<hbng::Form> Forms,
                            BlockWords &B, std::vector<std::string> &Failed,
@@ -1772,7 +1782,13 @@ bool AArch64HBNGAnnotate::runOnMachineFunction(MachineFunction &MF) {
     // Each block's groups, one per instruction, with the block's index in
     // BBAnnotationInfos. Nothing is printed before the whole function is
     // built, so that later steps can work across its blocks.
-    std::vector<std::pair<size_t, std::vector<hbng::Group>>> Blocks;
+    struct BlockGroups {
+      size_t Index;
+      std::vector<hbng::Group> Groups;
+      // Each group's instruction.
+      std::vector<MachineInstr *> MIs;
+    };
+    std::vector<BlockGroups> Blocks;
     for (auto &MBB : MF) {
       LLVM_DEBUG(dbgs() << "bblock: " << MBB.getName() << "\n");
       // Get the symbol of the basic block
@@ -1803,7 +1819,8 @@ bool AArch64HBNGAnnotate::runOnMachineFunction(MachineFunction &MF) {
         BBAnnotationInfo.NumInstrs = Groups.size();
         BBAnnotationInfo.EndsInWaypoint = LastMI && isWaypoint(*LastMI);
         LastMI = nullptr;
-        Blocks.push_back({FI->BBAnnotationInfos.size(), std::move(Groups)});
+        Blocks.push_back(
+            {FI->BBAnnotationInfos.size(), std::move(Groups), std::move(MIs)});
         Groups.clear();
         MIs.clear();
         FI->BBAnnotationInfos.push_back(BBAnnotationInfo);
@@ -1934,8 +1951,9 @@ bool AArch64HBNGAnnotate::runOnMachineFunction(MachineFunction &MF) {
     std::optional<hbng::BlockForms> Composer;
     if (BlockForms)
       Composer.emplace(Terms);
-    for (const auto &[Index, Groups] : Blocks) {
-      HBNGAnnotationInfo &Info = FI->BBAnnotationInfos[Index];
+    for (const BlockGroups &BG : Blocks) {
+      const std::vector<hbng::Group> &Groups = BG.Groups;
+      HBNGAnnotationInfo &Info = FI->BBAnnotationInfos[BG.Index];
       Info.Binary = Binary;
       std::vector<std::string> Text;
       auto Print = [&](unsigned Offset, const hbng::Transfer &T) {
@@ -1976,8 +1994,30 @@ bool AArch64HBNGAnnotate::runOnMachineFunction(MachineFunction &MF) {
         report_fatal_error("HBNG: the annotations of block " + Block +
                            " can't be encoded:" + Why);
       }
-      for (const hbng::Serialized &S : B.Words)
+      for (hbng::Serialized &S : B.Words) {
+        unsigned First = Info.Words.size();
+        for (const hbng::Lo12Fixup &X : S.Fixups) {
+          const MachineInstr &MI = *BG.MIs[X.Offset / 4];
+          const MachineOperand *MO = lo12Operand(MI);
+          if (!MO)
+            report_fatal_error("HBNG: no symbol for the LO12 of " +
+                               TII->getName(MI.getOpcode()) + " in block " +
+                               Block);
+          unsigned Flags = MO->getTargetFlags();
+          bool Got = Flags & AArch64II::MO_GOT;
+          if (Flags & AArch64II::MO_TLS)
+            report_fatal_error("HBNG: a TLS LO12 in the binary annotations "
+                               "of block " + Block);
+          Info.Lo12Fixups.push_back(
+              {First + X.Word, *MO,
+               Got ? "R_AARCH64_LD64_GOT_LO12_NC"
+                   : "R_AARCH64_ADD_ABS_LO12_NC"});
+          // The linker writes a GOT slot's offset divided by 8.
+          if (Got)
+            S.Words[X.Word] |= 3u << hbng::word::Lo12ScaleShift;
+        }
         Info.Words.insert(Info.Words.end(), S.Words.begin(), S.Words.end());
+      }
       if (Info.Words.size() > UINT16_MAX || Info.NumInstrs > UINT16_MAX)
         report_fatal_error("HBNG: block " + Block +
                            " has too many words for the block table");

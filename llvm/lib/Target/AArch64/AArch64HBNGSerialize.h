@@ -14,8 +14,16 @@
 namespace llvm {
 namespace hbng {
 
+// A LO12 extension word, whose offset the linker writes from the symbol of
+// the instruction at Offset in the block.
+struct Lo12Fixup {
+  unsigned Word;
+  unsigned Offset;
+};
+
 struct Serialized {
   std::vector<uint32_t> Words;
+  std::vector<Lo12Fixup> Fixups;
   // What could not be encoded, one line each ("<kind> <statements>"); the
   // words are empty then.
   std::vector<std::string> Unencodable;

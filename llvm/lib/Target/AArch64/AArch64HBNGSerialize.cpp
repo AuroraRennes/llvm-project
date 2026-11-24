@@ -91,6 +91,8 @@ Term base(const Span &S) { return {S.Id, uint64_t(S.Lo)}; }
 // The extension words after a word.
 struct Exts {
   SmallVector<uint32_t, 4> W;
+  int Lo12 = -1; // which of W is the LO12 word
+  unsigned Lo12Offset = 0;
 };
 
 // The OFFSET words of C: the fewest whose bits hold it, the first signed.
@@ -458,7 +460,11 @@ bool FormSerializer::allocate(const std::vector<int> &Order) {
 
 void FormSerializer::put(uint32_t W, const Exts &E) {
   R.Words.push_back(W);
-  R.Words.insert(R.Words.end(), E.W.begin(), E.W.end());
+  for (size_t I = 0; I < E.W.size(); ++I) {
+    if (int(I) == E.Lo12)
+      R.Fixups.push_back({unsigned(R.Words.size()), E.Lo12Offset});
+    R.Words.push_back(E.W[I]);
+  }
 }
 
 // The base, offset field and extension words of address A; false if they
@@ -487,6 +493,7 @@ bool FormSerializer::address(Term A, unsigned &Base, int32_t &Off, Exts &E) {
   std::string Why;
   SmallVector<unsigned, 2> Plain;
   SmallVector<Index, 2> Indices;
+  std::optional<unsigned> Lo12;
   for (const TermPart &P : Pool.parts(A)) {
     if (P.K == TermPart::Masked) {
       Why = "mask";
@@ -506,6 +513,16 @@ bool FormSerializer::address(Term A, unsigned &Base, int32_t &Off, Exts &E) {
                          P.ExtKind == Ext::SXTW ? word::ExtendSXTW
                                                 : word::ExtendUXTW,
                          P.Shift, false});
+      continue;
+    }
+    StringRef Name = P.Name;
+    if (Name.consume_front("LO12@")) {
+      unsigned At;
+      if (P.Coeff != 1 || Name.getAsInteger(10, At) || Lo12) {
+        Why = "lo12";
+        break;
+      }
+      Lo12 = At;
       continue;
     }
     unsigned Code = CodeOf(P.Name);
@@ -545,6 +562,11 @@ bool FormSerializer::address(Term A, unsigned &Base, int32_t &Off, Exts &E) {
     Indices.push_back({Code});
   for (const Index &X : Indices)
     E.W.push_back(word::indexExt(X.Code, X.Ext, X.Shift, X.Neg));
+  if (Lo12) {
+    E.Lo12 = int(E.W.size());
+    E.Lo12Offset = *Lo12;
+    E.W.push_back(word::lo12Ext(0));
+  }
   Off = 0;
   if (isIntN(word::OffBits, C))
     Off = int32_t(C);
@@ -727,8 +749,10 @@ Serialized FormSerializer::run(const Transfer &T) {
   for (int I : Order)
     emit(I);
   values(T);
-  if (!R.ok())
+  if (!R.ok()) {
     R.Words.clear();
+    R.Fixups.clear();
+  }
   return std::move(R);
 }
 
@@ -740,7 +764,8 @@ Serialized FormSerializer::run(const Transfer &T) {
 class Runner {
   TermPool &Pool;
   ArrayRef<uint32_t> Words;
-  std::array<LocSet, 32> X; // 31: SP's tag
+  std::map<unsigned, unsigned> Lo12At; // word index -> instruction offset
+  std::array<LocSet, 32> X;            // 31: SP's tag
   std::array<LocSet, word::NumTemps> T;
   std::map<Loc, LocSet> Mem;
   Term SP, FP;
@@ -750,6 +775,8 @@ class Runner {
 public:
   Runner(TermPool &Pool, const Serialized &S)
       : Pool(Pool), Words(S.Words), SP(Pool.sp()), FP(Pool.fp()) {
+    for (const Lo12Fixup &F : S.Fixups)
+      Lo12At[F.Word] = F.Offset;
     for (unsigned N = 0; N < 32; ++N)
       X[N] = {Loc::x(N)};
   }
@@ -761,6 +788,7 @@ private:
   struct Ext {
     SmallVector<uint32_t, 2> Index, Offset;
     std::optional<uint32_t> Length, Align;
+    std::optional<unsigned> Lo12;
   };
   bool fail(const Twine &Why) {
     if (Err.empty())
@@ -813,6 +841,13 @@ bool Runner::exts(size_t &I, unsigned Allowed, Ext &E) {
     case word::ExtIndex:
       E.Index.push_back(P);
       break;
+    case word::ExtLo12: {
+      auto It = Lo12At.find(I);
+      if (It == Lo12At.end())
+        return fail("LO12 word without a fixup");
+      E.Lo12 = It->second;
+      break;
+    }
     case word::ExtOffset:
       E.Offset.push_back(P);
       break;
@@ -842,7 +877,7 @@ bool Runner::code(unsigned C, Term &A) {
   return true;
 }
 
-// The address of a memory or value word: base, index terms, offset,
+// The address of a memory or value word: base, index terms, LO12, offset,
 // alignment.
 bool Runner::address(uint32_t W, const Ext &E, Term &A) {
   unsigned Base = word::memBase(W);
@@ -864,6 +899,8 @@ bool Runner::address(uint32_t W, const Ext &E, Term &A) {
       S = Pool.neg(S);
     A = Pool.add(A, S);
   }
+  if (E.Lo12)
+    A = Pool.add(A, Pool.lo12At(*E.Lo12));
   int64_t C = word::memOff(W);
   if (!E.Offset.empty()) {
     if (C)
@@ -927,8 +964,8 @@ bool Runner::memory(uint32_t W, const Ext &E) {
 // Runs the word at I and its extension words.
 bool Runner::step(size_t &I) {
   uint32_t W = Words[I++];
-  constexpr unsigned AddrExts =
-      1u << word::ExtIndex | 1u << word::ExtOffset | 1u << word::ExtAlign;
+  constexpr unsigned AddrExts = 1u << word::ExtIndex | 1u << word::ExtLo12 |
+                                1u << word::ExtOffset | 1u << word::ExtAlign;
   constexpr unsigned MemExts = AddrExts | 1u << word::ExtLength;
   Ext E;
   switch (word::kindOf(W)) {

@@ -366,6 +366,7 @@ private:
   void emitHBNGBasicBlockTableSection();
   void emitHBNGSkipSection();
   void emitHBNGFormSections();
+  MCSymbol *hbngSymbol(const MachineOperand &MO);
   void emitFunctionBodyStart() override;
   void emitBasicBlockStart(const MachineBasicBlock &MBB) override;
 
@@ -1201,8 +1202,24 @@ void AArch64AsmPrinter::emitHBNGAnnotationSection(Module &M) {
         OutStreamer->emitBytes(Annotation);
       continue;
     }
-    for (uint32_t Word : AnnotationInfo.Words)
-      OutStreamer->emitIntValueInHex(Word, 4);
+    // The words; on each LO12 word the relocation of its instruction's
+    // symbol, which writes the symbol's low 12 bits into bits 21:10.
+    auto Fixup = AnnotationInfo.Lo12Fixups.begin();
+    for (size_t I = 0; I < AnnotationInfo.Words.size(); ++I) {
+      if (Fixup != AnnotationInfo.Lo12Fixups.end() && Fixup->Word == I) {
+        MCSymbol *At = OutContext.createTempSymbol();
+        OutStreamer->emitLabel(At);
+        const MCExpr *Target = MCSymbolRefExpr::create(Fixup->Sym, OutContext);
+        if (Fixup->Addend)
+          Target = MCBinaryExpr::createAdd(
+              Target, MCConstantExpr::create(Fixup->Addend, OutContext),
+              OutContext);
+        OutStreamer->emitRelocDirective(
+            *MCSymbolRefExpr::create(At, OutContext), Fixup->Reloc, Target);
+        ++Fixup;
+      }
+      OutStreamer->emitIntValueInHex(AnnotationInfo.Words[I], 4);
+    }
   }
 }
 
@@ -1270,14 +1287,37 @@ void AArch64AsmPrinter::emitHBNGSkipSection() {
 void AArch64AsmPrinter::emitFunctionBodyStart() {
   AsmPrinter::emitFunctionBodyStart();
 
-  // HBNG: Add basic block table to the global one
+  // HBNG: Add basic block table to the global one, the symbols of LO12
+  // words resolved while the function's constant pool and jump tables are.
   const auto *FI = MF->getInfo<AArch64FunctionInfo>();
-  if (!FI->BBAnnotationInfos.empty()){
-    HBNGAnnotationInfos.insert(
-      HBNGAnnotationInfos.end(),
-      FI->BBAnnotationInfos.begin(),
-      FI->BBAnnotationInfos.end()
-    );
+  size_t First = HBNGAnnotationInfos.size();
+  HBNGAnnotationInfos.insert(HBNGAnnotationInfos.end(),
+                             FI->BBAnnotationInfos.begin(),
+                             FI->BBAnnotationInfos.end());
+  for (size_t I = First; I < HBNGAnnotationInfos.size(); ++I)
+    for (auto &Fixup : HBNGAnnotationInfos[I].Lo12Fixups) {
+      Fixup.Sym = hbngSymbol(Fixup.Operand);
+      Fixup.Addend = Fixup.Operand.isJTI() ? 0 : Fixup.Operand.getOffset();
+    }
+}
+
+// The symbol of an instruction's symbol operand.
+MCSymbol *AArch64AsmPrinter::hbngSymbol(const MachineOperand &MO) {
+  switch (MO.getType()) {
+  case MachineOperand::MO_GlobalAddress:
+    return MCInstLowering.GetGlobalAddressSymbol(MO);
+  case MachineOperand::MO_ExternalSymbol:
+    return MCInstLowering.GetExternalSymbolSymbol(MO);
+  case MachineOperand::MO_ConstantPoolIndex:
+    return GetCPISymbol(MO.getIndex());
+  case MachineOperand::MO_JumpTableIndex:
+    return GetJTISymbol(MO.getIndex());
+  case MachineOperand::MO_BlockAddress:
+    return GetBlockAddressSymbol(MO.getBlockAddress());
+  case MachineOperand::MO_MCSymbol:
+    return MO.getMCSymbol();
+  default:
+    report_fatal_error("HBNG: a LO12 without a symbol");
   }
 }
 

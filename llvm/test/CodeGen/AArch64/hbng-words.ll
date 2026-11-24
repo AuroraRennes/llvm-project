@@ -1,7 +1,8 @@
-; Binary annotations: each block's words and the word count in the block
-; table. Every form's words are run and compared with the form
-; (-hbng-serialize-verify).
+; Binary annotations: each block's words, the relocation of each LO12 word
+; and the word count in the block table. Every form's words are run and
+; compared with the form (-hbng-serialize-verify).
 ; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-block-forms -hbng-annot-format=binary -hbng-serialize-verify -O2 < %s | FileCheck %s
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-block-forms -hbng-annot-format=binary -O2 -filetype=obj < %s | llvm-readobj -r - | FileCheck %s --check-prefix=RELOC
 
 ; Words, kind in the top 3 bits (llvm/Support/HBNGFormat.h); each line says
 ; what the word does, "then:" before its extension words (kind 7).
@@ -49,6 +50,40 @@
 ; CHECK-NEXT:  .word 0x2000
 ; CHECK-NEXT:  .word 0x48006000
 ;
+; s is loaded once; an INDEX word; a LO12 word with the relocation of s on
+; it; the stored w8 is X8, which holds X0's entry tag.
+; CHECK-LABEL: HBNG_lo12_annot:
+;   X8 <- X0 | Z
+;   X9 <- Z | Z
+;   X11 <- M[S2 + LO12 .. +4], then:
+;   LO12, written by the linker
+;   X10 <- X11 | Z
+;   X10 <- X10 | M[S0 + 8*S1 .. +8], then:
+;   INDEX S1, shift 3
+;   X12 <- Z | Z
+;   X0 <- M[S3 + 4128 .. +8], then:
+;   OFFSET 4128
+;   M[S4 + LO12 .. +4] <- X8, then:
+;   LO12
+;   M[S5 .. +8] <- X10
+; CHECK-NEXT:  .word 0x801f000
+; CHECK-NEXT:  .word 0x97df000
+; CHECK-NEXT:  .word 0x2b024000
+; CHECK-NEXT:  .Ltmp0:
+; CHECK-NEXT:  .reloc .Ltmp0, R_AARCH64_ADD_ABS_LO12_NC, s
+; CHECK-NEXT:  .word 0xe4000000
+; CHECK-NEXT:  .word 0xa2df000
+; CHECK-NEXT:  .word 0x2a406000
+; CHECK-NEXT:  .word 0xe0118000
+; CHECK-NEXT:  .word 0xc7df000
+; CHECK-NEXT:  .word 0x20036000
+; CHECK-NEXT:  .word 0xe8001020
+; CHECK-NEXT:  .word 0x48044000
+; CHECK-NEXT:  .Ltmp1:
+; CHECK-NEXT:  .reloc .Ltmp1, R_AARCH64_ADD_ABS_LO12_NC, s
+; CHECK-NEXT:  .word 0xe4000000
+; CHECK-NEXT:  .word 0x4a056000
+;
 ; svc ends its block; an unsupported instruction is an alarm.
 ; CHECK-LABEL: HBNG_sys_annot:
 ;   X8 <- X0 | Z
@@ -75,10 +110,20 @@
 ; CHECK-NEXT:  .hword 32774
 ; CHECK-NEXT:  .hword 0
 ; CHECK-NEXT:  .hword 9
+; CHECK:       .word HBNG_lo12_annot
+; CHECK-NEXT:  .hword 32784
+; CHECK-NEXT:  .hword 6
+; CHECK-NEXT:  .hword 13
 ; The object's format: binary.
 ; CHECK:       .section .hbngfmt,"",@progbits
 ; CHECK-NEXT:  .byte 1
+;
+; RELOC:       Section ({{[0-9]+}}) .rela.hbngannot {
+; RELOC-NEXT:    0x50 R_AARCH64_ADD_ABS_LO12_NC s 0x0
+; RELOC-NEXT:    0x70 R_AARCH64_ADD_ABS_LO12_NC s 0x0
 
+@g = dso_local global [600 x i64] zeroinitializer
+@s = internal global i32 0
 declare void @h(i64, i64)
 
 define void @frame(i64 %a, i64 %b) "frame-pointer"="all" {
@@ -91,6 +136,19 @@ define i64 @reuse(i64 %x, i64 %y, i64 %z, ptr %p) {
   store i64 %o, ptr %p
   %s = add i64 %o, %z
   ret i64 %s
+}
+
+define i64 @lo12(i64 %i, ptr %p) {
+  %pi = getelementptr i64, ptr %p, i64 %i
+  %v = load i64, ptr %pi
+  %sv = load i32, ptr @s
+  %se = sext i32 %sv to i64
+  %o = or i64 %v, %se
+  store i64 %o, ptr getelementptr (i8, ptr @g, i64 8)
+  %t = trunc i64 %i to i32
+  store i32 %t, ptr @s
+  %r = load i64, ptr getelementptr (i8, ptr @g, i64 4136)
+  ret i64 %r
 }
 
 define i64 @sys(i64 %n) {
