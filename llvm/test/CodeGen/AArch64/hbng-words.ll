@@ -84,6 +84,13 @@
 ; CHECK-NEXT:  .word 0xe4000000
 ; CHECK-NEXT:  .word 0x4a056000
 ;
+; A 16-byte copy: V0 loaded, then stored.
+; CHECK-LABEL: HBNG_copy_annot:
+;   V0[0:16] <- M[S0 .. +16] per 1
+;   M[S1 .. +16] <- V0[0:16] per 1
+; CHECK-NEXT:  .word 0xa0008000
+; CHECK-NEXT:  .word 0xc0018000
+;
 ; svc ends its block; an unsupported instruction is an alarm.
 ; CHECK-LABEL: HBNG_sys_annot:
 ;   X8 <- X0 | Z
@@ -149,6 +156,12 @@ define i64 @lo12(i64 %i, ptr %p) {
   store i32 %t, ptr @s
   %r = load i64, ptr getelementptr (i8, ptr @g, i64 4136)
   ret i64 %r
+}
+
+define void @copy(ptr %d, ptr %s) {
+  %v = load <16 x i8>, ptr %s
+  store <16 x i8> %v, ptr %d
+  ret void
 }
 
 define i64 @sys(i64 %n) {

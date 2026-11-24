@@ -74,17 +74,21 @@ struct Task {
     XDst,   // Xd <- Val
     Temp,   // T <- Val, for a store
     Save,   // T <- a location read before it is overwritten (Val)
+    VSave,  // VT <- bytes read exactly (In): V bytes in place, memory at 0
     Store,  // M[Out] <- SrcReg, Z or a provider
     VLoad,  // V[Out] <- M[In] byte for byte
     VStore, // M[Out] <- V[In] byte for byte
     VMove,  // V[Out] <- V[In]
     VClear, // V[Out] <- 0
+    VCopy,  // M[Out] <- M[In] byte for byte, through a VT
   } K;
   Span Out;
   bool HasOut = false;
   Value Val;
   Span In;
   bool HasIn = false;
+  // The VSave whose temporary holds In, read instead of In.
+  int InProv = -1;
   int SrcReg = -1;  // a Store's register; -1: Z, or Provs[0]
   bool Acc = false; // a Store ORing into the bytes' own tags
   // A V write: the bytes written, and whether the register's bytes above
@@ -148,7 +152,8 @@ private:
   bool order(std::vector<int> &Order);
   bool allocate(const std::vector<int> &Order);
   std::vector<std::pair<Span, bool>> reads(const Task &T) const;
-  int save(const Span &S, std::map<Span, int> &Saved,
+  int save(const Span &S, bool Exact,
+           std::map<std::pair<Span, bool>, int> &Saved,
            const std::vector<bool> &Done);
   void replace(Task &T, const Span &S, int By);
 
@@ -159,6 +164,7 @@ private:
                unsigned VStart = 0);
   uint32_t xreg(unsigned N);
   uint32_t provReg(int P);
+  uint32_t vtemp(int P) { return word::field(unsigned(TempNo[P]), true); }
   void emitOr(uint32_t D, const Task &T);
   void emitStore(const Task &T);
   void emit(int I);
@@ -195,8 +201,8 @@ Value FormSerializer::valueOf(const LocSet &Srcs) {
   return V;
 }
 
-// The memory bytes written, as runs: byte for byte from V bytes (VStore),
-// else the same tag to every byte (Store).
+// The memory bytes written, as runs: byte for byte from V bytes (VStore) or
+// from memory (VCopy), else the same tag to every byte (Store).
 void FormSerializer::memoryWrites(const std::map<Loc, Dep> &Deps) {
   ByteList Bytes;
   for (const auto &[L, D] : Deps)
@@ -228,6 +234,10 @@ void FormSerializer::memoryWrites(const std::map<Loc, Dep> &Deps) {
         if (K == Loc::VByte &&
             (S->N != S0->N || int64_t(S->B) != int64_t(S0->B) + D))
           break;
+        if (K == Loc::Mem &&
+            (S->Addr.Sum != S0->Addr.Sum ||
+             int64_t(S->Addr.Const) != int64_t(S0->Addr.Const) + D))
+          break;
       }
       return J;
     };
@@ -240,44 +250,47 @@ void FormSerializer::memoryWrites(const std::map<Loc, Dep> &Deps) {
       T.K = Task::VStore;
       T.HasIn = true;
       T.In = {Span::V, S0->N, S0->B, int64_t(S0->B + (End - I))};
-      T.Out = {Span::M, L.Addr.Sum, C, C + int64_t(End - I)};
-      Tasks.push_back(std::move(T));
-      I = End;
-      continue;
-    }
-    // The same sources for every byte of the run, or each byte its own tag
-    // ORed with the same sources (an atomic OR: a store with accumulate).
-    const Dep &D = *Bytes[I].second;
-    auto Others = [&](size_t J) {
-      LocSet S = Bytes[J].second->Srcs;
-      S.erase(Bytes[J].first);
-      return S;
-    };
-    LocSet Srcs = D.Srcs;
-    T.K = Task::Store;
-    // Only with register sources: a read-modify-write of a wider load
-    // (M[a + i] <- M[a .. +8] | X9) reads the same bytes for every byte.
-    T.Acc = D.Srcs.count(L) &&
-            none_of(Others(I), [](const Loc &S) { return S.K == Loc::Mem; });
-    if (T.Acc) {
-      Srcs = Others(I);
-      for (End = I + 1; Next(End) && Bytes[End].second->Srcs.count(
-                                         Bytes[End].first) &&
-                        Others(End) == Srcs;
-           ++End)
-        ;
+    } else if ((End = Exact(Loc::Mem)) > I + 1) {
+      const Loc *S0 = Single(*Bytes[I].second);
+      T.K = Task::VCopy;
+      T.HasIn = true;
+      int64_t SC = int64_t(S0->Addr.Const);
+      T.In = {Span::M, S0->Addr.Sum, SC, SC + int64_t(End - I)};
     } else {
-      for (End = I + 1; Next(End) && Bytes[End].second->Srcs == D.Srcs;
-           ++End)
-        ;
+      // The same sources for every byte of the run, or each byte its own tag
+      // ORed with the same sources (an atomic OR: a store with accumulate).
+      const Dep &D = *Bytes[I].second;
+      auto Others = [&](size_t J) {
+        LocSet S = Bytes[J].second->Srcs;
+        S.erase(Bytes[J].first);
+        return S;
+      };
+      LocSet Srcs = D.Srcs;
+      T.K = Task::Store;
+      // Only with register sources: a read-modify-write of a wider load
+      // (M[a + i] <- M[a .. +8] | X9) reads the same bytes for every byte.
+      T.Acc = D.Srcs.count(L) &&
+              none_of(Others(I), [](const Loc &S) { return S.K == Loc::Mem; });
+      if (T.Acc) {
+        Srcs = Others(I);
+        for (End = I + 1; Next(End) && Bytes[End].second->Srcs.count(
+                                           Bytes[End].first) &&
+                          Others(End) == Srcs;
+             ++End)
+          ;
+      } else {
+        for (End = I + 1; Next(End) && Bytes[End].second->Srcs == D.Srcs;
+             ++End)
+          ;
+      }
+      Value V = valueOf(Srcs);
+      if (V.empty())
+        T.SrcReg = -1;
+      else if (V.Regs.size() == 1 && V.Mems.empty() && V.Vs.empty())
+        T.SrcReg = int(V.Regs[0]);
+      else
+        T.Val = std::move(V); // computed into a register below
     }
-    Value V = valueOf(Srcs);
-    if (V.empty())
-      T.SrcReg = -1;
-    else if (V.Regs.size() == 1 && V.Mems.empty() && V.Vs.empty())
-      T.SrcReg = int(V.Regs[0]);
-    else
-      T.Val = std::move(V); // computed into a register below
     T.Out = {Span::M, L.Addr.Sum, C, C + int64_t(End - I)};
     Tasks.push_back(std::move(T));
     I = End;
@@ -377,7 +390,8 @@ int FormSerializer::provider(const Value &V) {
 // Greedy reuse: tasks computing the same value copy one of them, preferably
 // one whose register no task reads at the entry (it can be written at any
 // time); a memory range loaded alone is read from that register instead of
-// loaded again.
+// loaded again; a byte-for-byte copy of memory a V register is loaded from
+// stores that register.
 void FormSerializer::reuse() {
   std::set<unsigned> Read;
   for (const Task &T : Tasks) {
@@ -428,6 +442,23 @@ void FormSerializer::reuse() {
       T.Provs.push_back(It->second);
     }
   }
+
+  std::map<Span, int> Loaded;
+  for (size_t I = 0; I < Tasks.size(); ++I)
+    if (Tasks[I].K == Task::VLoad)
+      Loaded.try_emplace(Tasks[I].In, int(I));
+  for (Task &T : Tasks) {
+    if (T.K != Task::VCopy)
+      continue;
+    auto It = Loaded.find(T.In);
+    if (It == Loaded.end())
+      continue;
+    const Span &V = Tasks[It->second].Out;
+    T.K = Task::VStore;
+    T.In = {Span::V, V.Id, V.Lo, V.Lo + T.In.size()};
+    T.InProv = It->second;
+    T.Provs = {It->second};
+  }
 }
 
 // What T reads at the form's entry, and whether byte for byte.
@@ -441,33 +472,47 @@ std::vector<std::pair<Span, bool>> FormSerializer::reads(const Task &T) const {
     R.push_back({V, false});
   if (T.SrcReg >= 0)
     R.push_back({Span::x(unsigned(T.SrcReg)), false});
-  if (T.HasIn)
+  if (T.HasIn && T.InProv < 0)
     R.push_back({T.In, true});
   return R;
 }
 
 // A copy of S taken before it is overwritten: a register that already holds
-// it, else a temporary.
-int FormSerializer::save(const Span &S, std::map<Span, int> &Saved,
+// it, or a V temporary when it is read byte for byte, else an X one.
+int FormSerializer::save(const Span &S, bool Exact,
+                         std::map<std::pair<Span, bool>, int> &Saved,
                          const std::vector<bool> &Done) {
-  auto [It, New] = Saved.try_emplace(S, int(Tasks.size()));
+  auto [It, New] = Saved.try_emplace({S, Exact}, int(Tasks.size()));
   if (!New)
     return It->second;
-  Value Want;
-  if (S.S == Span::X)
-    Want.Regs = {S.Id};
-  else if (S.S == Span::M)
-    Want.Mems = {S};
-  else
-    Want.Vs = {S};
-  for (size_t P = 0; P < Done.size(); ++P)
-    if (Done[P] && (Tasks[P].K == Task::XDst || Tasks[P].K == Task::Temp ||
-                    Tasks[P].K == Task::Save) &&
-        Tasks[P].Provs.empty() && Tasks[P].Val == Want)
-      return It->second = int(P);
+  if (!Exact) {
+    Value Want;
+    if (S.S == Span::X)
+      Want.Regs = {S.Id};
+    else if (S.S == Span::M)
+      Want.Mems = {S};
+    else
+      Want.Vs = {S};
+    for (size_t P = 0; P < Done.size(); ++P)
+      if (Done[P] && (Tasks[P].K == Task::XDst || Tasks[P].K == Task::Temp ||
+                      Tasks[P].K == Task::Save) &&
+          Tasks[P].Provs.empty() && Tasks[P].Val == Want)
+        return It->second = int(P);
+  }
   Task T;
-  T.K = Task::Save;
-  T.Val = Want;
+  if (Exact) {
+    T.K = Task::VSave;
+    T.HasIn = true;
+    T.In = S;
+  } else {
+    T.K = Task::Save;
+    if (S.S == Span::X)
+      T.Val.Regs = {S.Id};
+    else if (S.S == Span::M)
+      T.Val.Mems = {S};
+    else
+      T.Val.Vs = {S};
+  }
   Tasks.push_back(std::move(T));
   return It->second;
 }
@@ -491,6 +536,11 @@ void FormSerializer::replace(Task &T, const Span &S, int By) {
     T.Provs = {By};
     return;
   }
+  if (T.HasIn && T.InProv < 0 && T.In == S) {
+    T.InProv = By;
+    T.Provs.push_back(By);
+    return;
+  }
 }
 
 // The tasks in an order where each reads its locations before they are
@@ -498,7 +548,7 @@ void FormSerializer::replace(Task &T, const Span &S, int By) {
 bool FormSerializer::order(std::vector<int> &Order) {
   std::vector<bool> Done;
   size_t Limit = 4 * Tasks.size() + 64;
-  std::map<Span, int> Saved;
+  std::map<std::pair<Span, bool>, int> Saved;
   auto Waits = [&](size_t B) {
     for (int P : Tasks[B].Provs)
       if (!Done[P])
@@ -513,7 +563,7 @@ bool FormSerializer::order(std::vector<int> &Order) {
     return false;
   };
   auto DefinesTemp = [&](const Task &T) {
-    return T.K == Task::Temp || T.K == Task::Save;
+    return T.K == Task::Temp || T.K == Task::Save || T.K == Task::VSave;
   };
   while (Order.size() < Tasks.size()) {
     Done.resize(Tasks.size(), false);
@@ -554,10 +604,7 @@ bool FormSerializer::order(std::vector<int> &Order) {
         continue;
       for (const auto &[S, Exact] : reads(Tasks[A]))
         if (mayOverlap(S, Out)) {
-          // Bytes read byte for byte are not saved yet.
-          if (Exact)
-            return false;
-          int By = save(S, Saved, Done);
+          int By = save(S, Exact, Saved, Done);
           replace(Tasks[A], S, By);
         }
     }
@@ -566,7 +613,8 @@ bool FormSerializer::order(std::vector<int> &Order) {
 }
 
 // Numbers the temporaries, each free again after its last reader; false if
-// more than NumTemps are live at once.
+// more than NumTemps of a kind are live at once. A VCopy loading through a
+// V temporary of its own holds it only while it runs.
 bool FormSerializer::allocate(const std::vector<int> &Order) {
   std::vector<unsigned> Pos(Tasks.size());
   for (size_t I = 0; I < Order.size(); ++I)
@@ -576,21 +624,28 @@ bool FormSerializer::allocate(const std::vector<int> &Order) {
     for (int P : Tasks[I].Provs)
       Last[P] = std::max(Last[P], int(Pos[I]));
   TempNo.assign(Tasks.size(), -1);
-  // For each number, the last position it is live at.
-  std::vector<int> Busy;
+  // For each number, the last position it is live at, X then V.
+  std::array<std::vector<int>, 2> Busy;
   for (size_t At = 0; At < Order.size(); ++At) {
     int I = Order[At];
-    if (Tasks[I].K != Task::Temp && Tasks[I].K != Task::Save)
+    const Task &T = Tasks[I];
+    int Space;
+    if (T.K == Task::Temp || T.K == Task::Save)
+      Space = 0;
+    else if (T.K == Task::VSave || (T.K == Task::VCopy && T.InProv < 0))
+      Space = 1;
+    else
       continue;
-    int End = std::max(Last[I], int(At));
-    auto Free = find_if(Busy, [&](int E) { return E < int(At); });
-    TempNo[I] = int(Free - Busy.begin());
-    if (Free == Busy.end())
-      Busy.push_back(End);
+    std::vector<int> &B = Busy[Space];
+    int End = T.K == Task::VCopy ? int(At) : std::max(Last[I], int(At));
+    auto Free = find_if(B, [&](int E) { return E < int(At); });
+    TempNo[I] = int(Free - B.begin());
+    if (Free == B.end())
+      B.push_back(End);
     else
       *Free = End;
   }
-  return Busy.size() <= word::NumTemps;
+  return Busy[0].size() <= word::NumTemps && Busy[1].size() <= word::NumTemps;
 }
 
 void FormSerializer::put(uint32_t W, const Exts &E) {
@@ -794,23 +849,49 @@ void FormSerializer::emit(int I) {
   case Task::Save:
     emitOr(word::field(unsigned(TempNo[I]), true), T);
     break;
+  case Task::VSave:
+    if (T.In.S == Span::V)
+      put(word::vmove(vtemp(I), word::field(T.In.Id, false),
+                      unsigned(T.In.Lo), unsigned(T.In.Lo), T.In.size(),
+                      false));
+    else
+      emitMem(word::KindVLoad, vtemp(I), false, T.In);
+    break;
   case Task::Store:
     emitStore(T);
     break;
   case Task::VLoad:
-    emitMem(word::KindVLoad, VD, false, T.In, unsigned(T.Out.Lo));
+    // From a saved copy of the memory, at the temporary's byte 0.
+    if (T.InProv >= 0)
+      put(word::vmove(VD, vtemp(T.InProv), unsigned(T.Out.Lo), 0, T.Len,
+                      false));
+    else
+      emitMem(word::KindVLoad, VD, false, T.In, unsigned(T.Out.Lo));
     break;
   case Task::VStore:
-    emitMem(word::KindVStore, word::field(T.In.Id, false), false, T.Out,
-            unsigned(T.In.Lo));
+    // From a V temporary, or the register a load wrote, as In says.
+    emitMem(word::KindVStore,
+            T.InProv >= 0 && Tasks[T.InProv].K == Task::VSave
+                ? vtemp(T.InProv)
+                : word::field(T.In.Id, false),
+            false, T.Out, unsigned(T.In.Lo));
     break;
   case Task::VMove:
-    put(word::vmove(VD, word::field(T.In.Id, false), unsigned(T.Out.Lo),
-                    unsigned(T.In.Lo), T.Len, T.Z));
+    put(word::vmove(VD,
+                    T.InProv >= 0 ? vtemp(T.InProv)
+                                  : word::field(T.In.Id, false),
+                    unsigned(T.Out.Lo), unsigned(T.In.Lo), T.Len, T.Z));
     break;
   case Task::VClear:
     put(word::vmove(VD, VZeroField, unsigned(T.Out.Lo), 0, T.Len, false));
     break;
+  case Task::VCopy: {
+    uint32_t VT = vtemp(T.InProv >= 0 ? T.InProv : I);
+    if (T.InProv < 0)
+      emitMem(word::KindVLoad, VT, false, T.In);
+    emitMem(word::KindVStore, VT, false, T.Out);
+    break;
+  }
   }
 }
 
@@ -923,6 +1004,7 @@ class Runner {
   std::array<LocSet, 32> X;            // 31: SP's tag
   std::array<LocSet, word::NumTemps> T;
   std::array<std::array<LocSet, 16>, 32> V;
+  std::array<std::array<LocSet, 16>, word::NumTemps> VT;
   std::map<Loc, LocSet> Mem;
   Term SP, FP;
   std::string Err;
@@ -990,6 +1072,8 @@ std::array<LocSet, 16> *Runner::vf(uint32_t F, bool Write) {
   unsigned N = F >> 1;
   if (!(F & 1))
     return &V[N];
+  if (N < word::NumTemps)
+    return &VT[N];
   if (N == word::VZero && !Write) {
     for (LocSet &S : Zeros)
       S.clear();
