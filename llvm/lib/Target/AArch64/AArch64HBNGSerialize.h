@@ -26,6 +26,10 @@ struct Serialized {
 // overwritten.
 Serialized serialize(const TermPool &Pool, const Transfer &Form);
 
+// Runs S's words over the form's entry state and compares the result with
+// Form: empty when they agree, else the first difference.
+std::string verify(TermPool &Pool, const Transfer &Form, const Serialized &S);
+
 } // namespace hbng
 } // namespace llvm
 

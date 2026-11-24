@@ -14,6 +14,7 @@
 #include "llvm/Support/HBNGFormat.h"
 #include "llvm/Support/raw_ostream.h"
 #include <algorithm>
+#include <array>
 #include <tuple>
 
 using namespace llvm;
@@ -190,8 +191,135 @@ Serialized FormSerializer::run(const Transfer &T) {
   return std::move(R);
 }
 
+//===----------------------------------------------------------------------===//
+// Running the words
+
+// The words' meaning: each location's tag as the entry locations it is the
+// union of.
+class Runner {
+  TermPool &Pool;
+  ArrayRef<uint32_t> Words;
+  std::array<LocSet, 32> X; // 31: SP's tag
+  std::string Err;
+  LocSet Empty;
+
+public:
+  Runner(TermPool &Pool, const Serialized &S) : Pool(Pool), Words(S.Words) {
+    for (unsigned N = 0; N < 32; ++N)
+      X[N] = {Loc::x(N)};
+  }
+  void run();
+  std::string compare(const Transfer &Form);
+
+private:
+  bool fail(const Twine &Why) {
+    if (Err.empty())
+      Err = Why.str();
+    return false;
+  }
+  LocSet *xf(uint32_t F, bool Write);
+  bool step(size_t &I);
+};
+
+LocSet *Runner::xf(uint32_t F, bool Write) {
+  unsigned N = F >> 1;
+  if (F & 1) {
+    if (N == word::SPTagReg)
+      return &X[31];
+  } else if (N < 31) {
+    return &X[N];
+  } else if (!Write) {
+    Empty.clear();
+    return &Empty;
+  }
+  fail("bad X field " + Twine(F));
+  return nullptr;
+}
+
+// Runs the word at I.
+bool Runner::step(size_t &I) {
+  uint32_t W = Words[I++];
+  switch (word::kindOf(W)) {
+  case word::KindReg: {
+    if (W & 0x7ff)
+      return fail("bad register word");
+    LocSet *A = xf(word::fieldA(W), false);
+    if (!A)
+      return false;
+    LocSet U = *A;
+    LocSet *B = xf(word::fieldB(W), false);
+    if (!B)
+      return false;
+    U.insert(B->begin(), B->end());
+    LocSet *D = xf(word::fieldD(W), true);
+    if (!D)
+      return false;
+    *D = std::move(U);
+    return true;
+  }
+  case word::KindOther:
+    if (word::isControl(W))
+      return fail("a control word among a form's words");
+    [[fallthrough]];
+  default:
+    return fail("a word of kind " + Twine(word::kindOf(W)));
+  }
+}
+
+void Runner::run() {
+  size_t I = 0;
+  while (I < Words.size() && step(I))
+    ;
+}
+
+std::string locName(const TermPool &Pool, const Loc &L) {
+  switch (L.K) {
+  case Loc::Reg:
+    return L.N == 31 ? "SP" : "X" + std::to_string(L.N);
+  case Loc::VByte:
+    return "V" + std::to_string(L.N) + "[" + std::to_string(L.B) + "]";
+  case Loc::Mem:
+    return "M[" + Pool.str(L.Addr) + "]";
+  }
+  return "?";
+}
+
+std::string setName(const TermPool &Pool, const LocSet &S) {
+  std::string Out = "{";
+  for (const Loc &L : S)
+    Out += (Out.size() > 1 ? " " : "") + locName(Pool, L);
+  return Out + "}";
+}
+
+std::string Runner::compare(const Transfer &Form) {
+  if (!Err.empty())
+    return Err;
+  auto Check = [&](const Loc &L, const LocSet &Got) {
+    auto It = Form.Deps.find(L);
+    LocSet Want = It != Form.Deps.end() ? It->second.Srcs : LocSet{L};
+    if (Got != Want && Err.empty())
+      Err = locName(Pool, L) + ": got " + setName(Pool, Got) + ", want " +
+            setName(Pool, Want);
+  };
+  for (unsigned N = 0; N < 32; ++N)
+    Check(Loc::x(N), X[N]);
+  return Err;
+}
+
 } // namespace
 
 Serialized llvm::hbng::serialize(const TermPool &Pool, const Transfer &Form) {
   return FormSerializer(Pool).run(Form);
+}
+
+std::string llvm::hbng::verify(TermPool &Pool, const Transfer &Form,
+                               const Serialized &S) {
+  if (Form.isOpaque()) {
+    uint32_t Want = word::control(
+        Form.Opaque == Transfer::Svc ? word::OpSvc : word::OpAlarm);
+    return S.Words.size() == 1 && S.Words[0] == Want ? "" : "control word";
+  }
+  Runner R(Pool, S);
+  R.run();
+  return R.compare(Form);
 }

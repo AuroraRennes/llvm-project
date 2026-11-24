@@ -45,6 +45,10 @@ static cl::opt<std::string> AnnotFormat(
     cl::desc("The annotations' format: text, or binary (the coprocessor's "
              "words)"));
 
+static cl::opt<bool> SerializeVerify(
+    "hbng-serialize-verify", cl::Hidden, cl::init(false),
+    cl::desc("Run each form's words and compare them with the form"));
+
 namespace {
 // A block's words: its forms'.
 struct BlockWords {
@@ -56,13 +60,21 @@ struct BlockWords {
 } // namespace
 
 static bool serializeForms(hbng::TermPool &Pool, ArrayRef<hbng::Form> Forms,
-                           BlockWords &B, std::vector<std::string> &Failed) {
+                           BlockWords &B, std::vector<std::string> &Failed,
+                           StringRef Block) {
   B.Words.clear();
   for (const hbng::Form &F : Forms) {
     hbng::Serialized S = hbng::serialize(Pool, F.T);
     if (!S.ok()) {
       Failed = S.Unencodable;
       return false;
+    }
+    if (SerializeVerify) {
+      std::string Diff = hbng::verify(Pool, F.T, S);
+      if (!Diff.empty())
+        report_fatal_error("HBNG: the words of block " + Block + " @" +
+                           Twine(F.Offset) + " differ from its form: " +
+                           Diff + "\n" + hbng::printTransfer(Pool, F.T));
     }
     B.Words.push_back(std::move(S));
   }
@@ -71,14 +83,15 @@ static bool serializeForms(hbng::TermPool &Pool, ArrayRef<hbng::Form> Forms,
 
 static BlockWords serializeBlock(hbng::TermPool &Pool,
                                  const std::optional<std::vector<hbng::Form>>
-                                     &Forms) {
+                                     &Forms,
+                                 StringRef Block) {
   BlockWords B;
   if (!Forms) {
     B.Failed = {"no forms (-hbng-block-forms)"};
     return B;
   }
   B.Forms = *Forms;
-  if (!serializeForms(Pool, B.Forms, B, B.Failed))
+  if (!serializeForms(Pool, B.Forms, B, B.Failed, Block))
     B.Words.clear();
   return B;
 }
@@ -1947,11 +1960,15 @@ bool AArch64HBNGAnnotate::runOnMachineFunction(MachineFunction &MF) {
           Text.push_back("END\n");
       }
       StringRef Block = Info.BBSymbol->getName();
-      if (Groups.empty() || !Binary) {
+      if (Groups.empty() || (!Binary && !SerializeVerify)) {
         Info.Annotations = std::move(Text);
         continue;
       }
-      BlockWords B = serializeBlock(Terms, Forms);
+      BlockWords B = serializeBlock(Terms, Forms, Block);
+      if (!Binary) {
+        Info.Annotations = std::move(Text);
+        continue;
+      }
       if (!B.Failed.empty()) {
         std::string Why;
         for (const std::string &F : B.Failed)

@@ -1,5 +1,6 @@
-; Binary annotations: each block's words.
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-block-forms -hbng-annot-format=binary -O2 < %s | FileCheck %s
+; Binary annotations: each block's words. Every form's words are run and
+; compared with the form (-hbng-serialize-verify).
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-block-forms -hbng-annot-format=binary -hbng-serialize-verify -O2 < %s | FileCheck %s
 
 ; Words, kind in the top 3 bits (llvm/Support/HBNGFormat.h); each line says
 ; what the word does, "then:" before its extension words (kind 7).
