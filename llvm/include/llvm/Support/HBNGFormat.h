@@ -70,6 +70,9 @@ constexpr unsigned SendIndexSize = 2;
 constexpr uint16_t WaypointBit = 0x8000;
 constexpr unsigned MaxBlockInstrs = 0x7fff;
 
+/// The most sends of one block: a value code names each.
+constexpr unsigned MaxBlockSends = 32;
+
 constexpr unsigned IndexRecordSize = 8;
 constexpr unsigned SkipRecordSize = 8;
 constexpr unsigned InfoSize = 4;

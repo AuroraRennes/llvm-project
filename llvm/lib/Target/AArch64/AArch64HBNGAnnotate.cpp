@@ -20,6 +20,7 @@
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/HBNGFormat.h"
 #include "llvm/Support/raw_ostream.h"
 #include "MCTargetDesc/AArch64AddressingModes.h"
 #include "MCTargetDesc/AArch64MCTargetDesc.h"
@@ -34,6 +35,8 @@ STATISTIC(NumBlockFormFallbacks,
 static cl::opt<bool> BlockForms(
     "hbng-block-forms", cl::Hidden, cl::init(false),
     cl::desc("Annotate each block as forms, runs of instructions composed"));
+
+STATISTIC(NumSendSplits, "Blocks ended before their 33rd send");
 
 //===----------------------------------------------------------------------===//
 // Helper generator functions
@@ -1735,6 +1738,7 @@ bool AArch64HBNGAnnotate::runOnMachineFunction(MachineFunction &MF) {
       unsigned SplitIndex = 0;
       // The current block's groups, one per instruction.
       std::vector<hbng::Group> Groups;
+      std::vector<MachineInstr *> MIs;
       // The block's last instruction with groups.
       MachineInstr *LastMI = nullptr;
       auto Close = [&] {
@@ -1743,7 +1747,60 @@ bool AArch64HBNGAnnotate::runOnMachineFunction(MachineFunction &MF) {
         LastMI = nullptr;
         Blocks.push_back({FI->BBAnnotationInfos.size(), std::move(Groups)});
         Groups.clear();
+        MIs.clear();
         FI->BBAnnotationInfos.push_back(BBAnnotationInfo);
+      };
+
+      // A new block's symbols, for the label that starts it.
+      auto NewBlock = [&] {
+        std::string SplitBaseName =
+            SymbolName + "_split_" + std::to_string(SplitIndex++);
+        BBAnnotationInfo.BBSymbol =
+            MF.getContext().getOrCreateSymbol(SplitBaseName);
+        BBAnnotationInfo.BBAnnotSymbol =
+            MF.getContext().getOrCreateSymbol(SplitBaseName + "_annot");
+        BBAnnotationInfo.Annotations = {};
+        BBAnnotationInfo.NumInstrs = 0;
+        BBAnnotationInfo.SendIndices.clear();
+      };
+      auto Restart = [&](MachineBasicBlock::iterator Where) {
+        BuildMI(MBB, Where, DebugLoc(), TII->get(AArch64::HBNG_ATOM_LABEL));
+        NewBlock();
+      };
+      // A block holds at most MaxBlockSends sends: it ends before MI, or
+      // before the sends just before MI (and a store-exclusive they follow),
+      // so that an access and its sends stay in one block.
+      auto SplitForSends = [&](MachineInstr &MI) {
+        size_t Start = Groups.size();
+        while (Start > 0 && isHBNGSend(*MIs[Start - 1]))
+          --Start;
+        if (Start > 0) {
+          std::optional<HBNGMemAccess> A = getHBNGMemAccess(*MIs[Start - 1]);
+          if (A && A->Status >= 0)
+            while (--Start > 0 && MIs[Start - 1] == MIs[Start])
+              ;
+        }
+        if (Start == 0)
+          Start = Groups.size();
+        std::vector<hbng::Group> Tail(Groups.begin() + Start, Groups.end());
+        std::vector<MachineInstr *> TailMIs(MIs.begin() + Start, MIs.end());
+        Groups.resize(Start);
+        MIs.resize(Start);
+        std::vector<unsigned> TailSends;
+        while (!BBAnnotationInfo.SendIndices.empty() &&
+               BBAnnotationInfo.SendIndices.back() >= Start) {
+          TailSends.insert(TailSends.begin(),
+                           BBAnnotationInfo.SendIndices.back() - Start);
+          BBAnnotationInfo.SendIndices.pop_back();
+        }
+        LastMI = MIs.back();
+        Close();
+        Restart(TailMIs.empty() ? MI.getIterator() : TailMIs[0]->getIterator());
+        Groups = std::move(Tail);
+        MIs = std::move(TailMIs);
+        BBAnnotationInfo.SendIndices = std::move(TailSends);
+        LastMI = MIs.empty() ? nullptr : MIs.back();
+        ++NumSendSplits;
       };
 
       for (auto MIIt = MBB.begin(), End = MBB.end(); MIIt != End; ++MIIt) {
@@ -1751,12 +1808,20 @@ bool AArch64HBNGAnnotate::runOnMachineFunction(MachineFunction &MF) {
         unsigned int Opcode = MI.getOpcode();
         StringRef Mnemonic = TII->getName(Opcode);
         LLVM_DEBUG(dbgs() << "instr: " << Mnemonic << "\n");
+        std::vector<hbng::Transfer> New = generateGroups(MI);
+        unsigned NewSends = 0;
+        for (const hbng::Transfer &T : New)
+          NewSends += T.Sends.size();
+        if (!Groups.empty() && BBAnnotationInfo.SendIndices.size() + NewSends >
+                                   hbng::MaxBlockSends)
+          SplitForSends(MI);
         size_t First = Groups.size();
-        for (hbng::Transfer &T : generateGroups(MI)) {
+        for (hbng::Transfer &T : New) {
           // One channel entry per send, at this group's index.
           for (size_t I = 0; I < T.Sends.size(); ++I)
             BBAnnotationInfo.SendIndices.push_back(Groups.size());
           Groups.push_back({std::move(T), 0});
+          MIs.push_back(&MI);
         }
         if (Groups.size() > First) {
           Groups.back().Writes = gprWrites(MI);
@@ -1770,9 +1835,7 @@ bool AArch64HBNGAnnotate::runOnMachineFunction(MachineFunction &MF) {
         bool IsLastInstr = std::next(MIIt) == End;
         if ((isWaypoint(MI) || containsSVC(MI)) && !IsLastInstr) {
           Close();
-
-          // Insert the pseudo instruction in the MBB
-          BuildMI(MBB, std::next(MIIt), DebugLoc(), TII->get(AArch64::HBNG_ATOM_LABEL));
+          Restart(std::next(MIIt));
           // The AsmPrinter finds the branches to a block by scanning its
           // predecessor's terminators back from the end; the pseudo stops the
           // scan, hiding this branch. Its targets must keep their labels (a
@@ -1781,18 +1844,8 @@ bool AArch64HBNGAnnotate::runOnMachineFunction(MachineFunction &MF) {
             if (MO.isMBB())
               MO.getMBB()->setLabelMustBeEmitted();
 
-          // Create the new symbols, splitting the basic block and annotations
-          std::string SplitBaseName = SymbolName + "_split_" + std::to_string(SplitIndex++);
-          MCSymbol *SplitBBSym = MF.getContext().getOrCreateSymbol(SplitBaseName);
-          MCSymbol *SplitAnnotSym = MF.getContext().getOrCreateSymbol(SplitBaseName + "_annot");
-          // Reset the BBAnnotation
-          BBAnnotationInfo.BBSymbol = SplitBBSym;
-          BBAnnotationInfo.BBAnnotSymbol = SplitAnnotSym;
-          BBAnnotationInfo.Annotations = {};
-          BBAnnotationInfo.NumInstrs = 0;
-          BBAnnotationInfo.SendIndices.clear();
-
-          LLVM_DEBUG(dbgs() << "Splitting the block, resetting info with: " << SplitBBSym->getName() << " and " << SplitAnnotSym->getName() << "\n");
+          LLVM_DEBUG(dbgs() << "Splitting the block at a waypoint: "
+                            << BBAnnotationInfo.BBSymbol->getName() << "\n");
         }
       }
 
