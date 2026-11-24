@@ -14,6 +14,7 @@
 
 #include "AArch64HBNGSerialize.h"
 #include "llvm/ADT/Twine.h"
+#include "llvm/ADT/bit.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/HBNGFormat.h"
 #include "llvm/Support/MathExtras.h"
@@ -82,6 +83,7 @@ struct Task {
     VClear, // V[Out] <- 0
     VFill,  // every byte of V[Out] <- Val, at most two X registers
     VCopy,  // M[Out] <- M[In] byte for byte, through a VT
+    VGroup, // V[Out] <- unions per group of GIns
   } K;
   Span Out;
   bool HasOut = false;
@@ -96,6 +98,11 @@ struct Task {
   // them are cleared too (Out then reaches 16).
   unsigned Len = 0;
   bool Z = false;
+  // A VGroup's groups of G bytes, each from groups of GIn bytes of the
+  // sources; the VSave read instead of a source, or -1.
+  unsigned G = 1, GIn = 1;
+  std::vector<Span> GIns;
+  std::vector<int> GProvs;
   // The tasks whose result this one reads.
   std::vector<int> Provs;
 };
@@ -147,6 +154,7 @@ private:
   Value valueOf(const LocSet &Srcs);
   void memoryWrites(const std::map<Loc, Dep> &Deps);
   void vectorWrites(const std::map<Loc, Dep> &Deps);
+  size_t group(const ByteList &Bytes, size_t I, Task &T);
   void mergeClears();
   void reuse();
   int provider(const Value &V);
@@ -168,6 +176,7 @@ private:
   uint32_t vtemp(int P) { return word::field(unsigned(TempNo[P]), true); }
   void emitOr(uint32_t D, const Task &T);
   void emitStore(const Task &T);
+  void emitGroup(const Task &T);
   void emit(int I);
   void values(const Transfer &T);
 };
@@ -298,8 +307,89 @@ void FormSerializer::memoryWrites(const std::map<Loc, Dep> &Deps) {
   }
 }
 
-// The V bytes written, as runs per register: loads, moves, clears, and runs
-// of bytes that all get one value (VFill).
+// Whether the V bytes from I are unions per group: groups of G bytes of one
+// register, group j from group j (GIn bytes) of each source register, two
+// sources or more chained through the destination. Fills T and returns the
+// end, or I.
+size_t FormSerializer::group(const ByteList &Bytes, size_t I, Task &T) {
+  const Loc &L = Bytes[I].first;
+  // Byte I's sources: one range per register, all of one length.
+  std::map<unsigned, std::pair<unsigned, unsigned>> Ranges;
+  for (const Loc &S : Bytes[I].second->Srcs) {
+    if (S.K != Loc::VByte)
+      return I;
+    auto [It, New] = Ranges.try_emplace(S.N, S.B, S.B + 1);
+    if (New)
+      continue;
+    if (It->second.second != S.B)
+      return I;
+    ++It->second.second;
+  }
+  if (Ranges.empty())
+    return I;
+  unsigned GIn = Ranges.begin()->second.second - Ranges.begin()->second.first;
+  for (const auto &[N, Rg] : Ranges)
+    if (Rg.second - Rg.first != GIn)
+      return I;
+  // Whether Bytes[J] is byte L.B + K of the register.
+  auto At = [&](size_t J, unsigned K) {
+    return J < Bytes.size() && Bytes[J].first.N == L.N &&
+           Bytes[J].first.B == L.B + K;
+  };
+  unsigned G = 1;
+  while (At(I + G, G) && Bytes[I + G].second->Srcs == Bytes[I].second->Srcs)
+    ++G;
+  // The following groups, from the following source groups.
+  unsigned M = 1;
+  for (;; ++M) {
+    if (L.B + (M + 1) * G > 16)
+      break;
+    LocSet Want;
+    bool Fits = true;
+    for (const auto &[N, Rg] : Ranges) {
+      if (Rg.first + (M + 1) * GIn > 16) {
+        Fits = false;
+        break;
+      }
+      for (unsigned B = Rg.first + M * GIn; B < Rg.first + (M + 1) * GIn; ++B)
+        Want.insert(Loc::v(N, B));
+    }
+    if (!Fits)
+      break;
+    bool Same = true;
+    for (unsigned K = 0; K < G && Same; ++K)
+      Same = At(I + M * G + K, M * G + K) &&
+             Bytes[I + M * G + K].second->Srcs == Want;
+    if (!Same)
+      break;
+  }
+  // Whole groups, a power of two of them, lengths powers of two.
+  M = llvm::bit_floor(M);
+  unsigned Len = M * G;
+  if (!isPowerOf2_32(G) || !isPowerOf2_32(GIn) || !isPowerOf2_32(Len))
+    return I;
+  // More than two sources chain through the destination, which then reads
+  // itself as groups of G and, at the entry, only in place.
+  if (Ranges.size() > 2) {
+    if (GIn != G)
+      return I;
+    auto Own = Ranges.find(L.N);
+    if (Own != Ranges.end() && Own->second.first != L.B)
+      return I;
+  }
+  T.K = Task::VGroup;
+  T.G = G;
+  T.GIn = GIn;
+  for (const auto &[N, Rg] : Ranges) {
+    T.GIns.push_back(
+        {Span::V, N, int64_t(Rg.first), int64_t(Rg.first + M * GIn)});
+    T.GProvs.push_back(-1);
+  }
+  return I + Len;
+}
+
+// The V bytes written, as runs per register: loads, moves, clears, unions
+// per group, and runs of bytes that all get one value (VFill).
 void FormSerializer::vectorWrites(const std::map<Loc, Dep> &Deps) {
   ByteList Bytes;
   for (const auto &[L, D] : Deps)
@@ -347,7 +437,7 @@ void FormSerializer::vectorWrites(const std::map<Loc, Dep> &Deps) {
       });
       T.HasIn = true;
       T.In = {Span::V, S0->N, S0->B, int64_t(S0->B + (End - I))};
-    } else {
+    } else if ((End = group(Bytes, I, T)) == I) {
       T.K = Task::VFill;
       End = Run([&](const Dep &E, int64_t) { return E.Srcs == D.Srcs; });
       T.Val = valueOf(D.Srcs);
@@ -359,14 +449,15 @@ void FormSerializer::vectorWrites(const std::map<Loc, Dep> &Deps) {
   }
 }
 
-// A clear of a V register's bytes above a move, into that word.
+// A clear of a V register's bytes above a move or a union per group, into
+// that word.
 void FormSerializer::mergeClears() {
   for (size_t C = 0; C < Tasks.size(); ++C) {
     if (Tasks[C].K != Task::VClear || Tasks[C].Out.Hi != 16)
       continue;
     for (Task &P : Tasks)
-      if (P.K == Task::VMove && !P.Z && P.Out.Id == Tasks[C].Out.Id &&
-          P.Out.Hi == Tasks[C].Out.Lo) {
+      if ((P.K == Task::VMove || P.K == Task::VGroup) && !P.Z &&
+          P.Out.Id == Tasks[C].Out.Id && P.Out.Hi == Tasks[C].Out.Lo) {
         P.Z = true;
         P.Out.Hi = 16;
         Tasks.erase(Tasks.begin() + C--);
@@ -475,6 +566,9 @@ std::vector<std::pair<Span, bool>> FormSerializer::reads(const Task &T) const {
     R.push_back({Span::x(unsigned(T.SrcReg)), false});
   if (T.HasIn && T.InProv < 0)
     R.push_back({T.In, true});
+  for (size_t I = 0; I < T.GIns.size(); ++I)
+    if (T.GProvs[I] < 0)
+      R.push_back({T.GIns[I], true});
   return R;
 }
 
@@ -542,6 +636,12 @@ void FormSerializer::replace(Task &T, const Span &S, int By) {
     T.Provs.push_back(By);
     return;
   }
+  for (size_t I = 0; I < T.GIns.size(); ++I)
+    if (T.GProvs[I] < 0 && T.GIns[I] == S) {
+      T.GProvs[I] = By;
+      T.Provs.push_back(By);
+      return;
+    }
 }
 
 // The tasks in an order where each reads its locations before they are
@@ -839,6 +939,40 @@ void FormSerializer::emitStore(const Task &T) {
   emitMem(word::KindStore, Src, T.Acc, T.Out);
 }
 
+// Vd <- unions per group of the sources, two per word, Vd itself first when
+// it is one; the later words OR into Vd.
+void FormSerializer::emitGroup(const Task &T) {
+  struct Src {
+    uint32_t F;
+    unsigned Start;
+  };
+  SmallVector<Src, 4> Srcs;
+  uint32_t D = word::field(T.Out.Id, false);
+  unsigned DS = unsigned(T.Out.Lo);
+  for (size_t I = 0; I < T.GIns.size(); ++I) {
+    const Span &S = T.GIns[I];
+    uint32_t F = T.GProvs[I] >= 0 ? vtemp(T.GProvs[I])
+                                  : word::field(S.Id, false);
+    Srcs.push_back({F, unsigned(S.Lo)});
+  }
+  auto Own = find_if(Srcs, [&](const Src &S) { return S.F == D; });
+  if (Own != Srcs.end())
+    std::rotate(Srcs.begin(), Own, Own + 1);
+  unsigned LogLen = Log2_32(T.Len), LogG = Log2_32(T.G);
+  auto Word = [&](Src A, Src B, bool Z) {
+    Exts E;
+    if (DS || A.Start || B.Start || T.GIn != T.G)
+      E.W.push_back(word::laneExt(
+          DS, A.Start, B.Start,
+          T.GIn != T.G ? Log2_32(T.GIn) : word::LaneSameGroup));
+    put(word::vgroup(D, A.F, B.F, LogLen, LogG, Z), E);
+  };
+  Src None{VZeroField, 0};
+  Word(Srcs[0], Srcs.size() > 1 ? Srcs[1] : None, T.Z);
+  for (size_t I = 2; I < Srcs.size(); ++I)
+    Word({D, DS}, Srcs[I], false);
+}
+
 void FormSerializer::emit(int I) {
   const Task &T = Tasks[I];
   uint32_t VD = word::field(T.Out.Id, false);
@@ -905,6 +1039,9 @@ void FormSerializer::emit(int I) {
     emitMem(word::KindVStore, VT, false, T.Out);
     break;
   }
+  case Task::VGroup:
+    emitGroup(T);
+    break;
   }
 }
 
@@ -1265,6 +1402,51 @@ bool Runner::memory(uint32_t W, const Ext &E, bool IsV) {
 // A V register operation.
 bool Runner::vreg(uint32_t W, const Ext &E) {
   unsigned Op = W & 3;
+  if (Op == word::VGroup) {
+    if (W >> 2 & 3)
+      return fail("bad GROUP word");
+    unsigned Len = 1u << (W >> 8 & 7), G = 1u << (W >> 5 & 7);
+    unsigned DS = 0, AS = 0, BS = 0, GIn = G;
+    if (E.Lane) {
+      DS = *E.Lane >> 22 & 15;
+      AS = *E.Lane >> 18 & 15;
+      BS = *E.Lane >> 14 & 15;
+      unsigned L = *E.Lane >> 11 & 7;
+      if (L != word::LaneSameGroup)
+        GIn = 1u << L;
+    }
+    unsigned Groups = Len / G;
+    if (!Groups || DS + Len > 16 || AS + Groups * GIn > 16 ||
+        BS + Groups * GIn > 16)
+      return fail("V group beyond 16 bytes");
+    auto *AP = vf(word::fieldA(W), false);
+    if (!AP)
+      return false;
+    std::array<LocSet, 16> A = *AP;
+    auto *BP = vf(word::fieldB(W), false);
+    if (!BP)
+      return false;
+    std::array<LocSet, 16> B = *BP;
+    std::array<LocSet, 16> Out;
+    for (unsigned J = 0; J < Groups; ++J) {
+      LocSet U;
+      for (unsigned K = 0; K < GIn; ++K) {
+        U.insert(A[AS + J * GIn + K].begin(), A[AS + J * GIn + K].end());
+        U.insert(B[BS + J * GIn + K].begin(), B[BS + J * GIn + K].end());
+      }
+      for (unsigned K = 0; K < G; ++K)
+        Out[J * G + K] = U;
+    }
+    auto *D = vf(word::fieldD(W), true);
+    if (!D)
+      return false;
+    for (unsigned K = 0; K < Len; ++K)
+      (*D)[DS + K] = std::move(Out[K]);
+    if (W >> 4 & 1)
+      for (unsigned K = DS + Len; K < 16; ++K)
+        (*D)[K].clear();
+    return true;
+  }
   if (Op == word::VMove) {
     if (W >> 2 & 3)
       return fail("bad MOVE word");
@@ -1285,8 +1467,6 @@ bool Runner::vreg(uint32_t W, const Ext &E) {
         (*D)[K].clear();
     return true;
   }
-  if (Op == word::VGroup)
-    return fail("V operation " + Twine(Op));
   if (W >> 2 & 1)
     return fail("bad FROMX/TOX word");
   unsigned S = W >> 7 & 15, N = (W >> 3 & 15) + 1;
@@ -1370,7 +1550,8 @@ bool Runner::step(size_t &I) {
     return true;
   }
   case word::KindVReg:
-    return exts(I, 0, E) && vreg(W, E);
+    return exts(I, (W & 3) == word::VGroup ? 1u << word::ExtLane : 0, E) &&
+           vreg(W, E);
   default:
     return fail("an extension word without its word");
   }

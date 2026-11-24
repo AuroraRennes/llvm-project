@@ -91,6 +91,15 @@
 ; CHECK-NEXT:  .word 0xa0008000
 ; CHECK-NEXT:  .word 0xc0018000
 ;
+; Unions per group: lane-wise (groups of 4), scalar (one group of 8 and the
+; upper half cleared).
+; CHECK-LABEL: HBNG_lanes_annot:
+;   V0[0:16] <- V0[0:16] | V1[0:16] per 4
+; CHECK-NEXT:  .word 0x80001440
+; CHECK-LABEL: HBNG_scalar_annot:
+;   V0[0:8] <- V0[0:8] | V1[0:8] per 8, V0[8:16] <- 0
+; CHECK-NEXT:  .word 0x80001370
+;
 ; svc ends its block; an unsupported instruction is an alarm.
 ; CHECK-LABEL: HBNG_sys_annot:
 ;   X8 <- X0 | Z
@@ -162,6 +171,16 @@ define void @copy(ptr %d, ptr %s) {
   %v = load <16 x i8>, ptr %s
   store <16 x i8> %v, ptr %d
   ret void
+}
+
+define <4 x i32> @lanes(<4 x i32> %a, <4 x i32> %b) {
+  %r = add <4 x i32> %a, %b
+  ret <4 x i32> %r
+}
+
+define double @scalar(double %a, double %b) {
+  %r = fadd double %a, %b
+  ret double %r
 }
 
 define i64 @sys(i64 %n) {
