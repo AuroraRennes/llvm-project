@@ -127,12 +127,15 @@ bool isChannelPage(const MachineInstr &MI) {
 }
 
 // The annotation pass ends a block (for the trace) after a branch, return or
-// call that is not the block's last instruction, and after an svc in inline
-// asm: no value pairs with a send across it.
+// call that is not the block's last instruction, after an isb, and after an
+// svc or isb in inline asm: no value pairs with a send across it.
 bool endsAnnotationBlock(const MachineInstr &MI) {
+  if (MI.isInlineAsm()) {
+    StringRef Asm = MI.getOperand(0).getSymbolName();
+    return Asm.contains("svc") || Asm.contains("isb");
+  }
   return MI.isBranch() || MI.isReturn() || MI.isCall() ||
-         (MI.isInlineAsm() &&
-          StringRef(MI.getOperand(0).getSymbolName()).contains("svc"));
+         MI.getOpcode() == AArch64::ISB;
 }
 
 bool isExclusiveAccess(unsigned Opc) {
