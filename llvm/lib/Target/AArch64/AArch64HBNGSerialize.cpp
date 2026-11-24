@@ -72,7 +72,7 @@ struct Value {
 struct Task {
   enum Kind : uint8_t {
     XDst,   // Xd <- Val
-    Temp,   // T <- Val, for a store
+    Temp,   // T <- Val, for a store or a V fill
     Save,   // T <- a location read before it is overwritten (Val)
     VSave,  // VT <- bytes read exactly (In): V bytes in place, memory at 0
     Store,  // M[Out] <- SrcReg, Z or a provider
@@ -80,6 +80,7 @@ struct Task {
     VStore, // M[Out] <- V[In] byte for byte
     VMove,  // V[Out] <- V[In]
     VClear, // V[Out] <- 0
+    VFill,  // every byte of V[Out] <- Val, at most two X registers
     VCopy,  // M[Out] <- M[In] byte for byte, through a VT
   } K;
   Span Out;
@@ -297,7 +298,8 @@ void FormSerializer::memoryWrites(const std::map<Loc, Dep> &Deps) {
   }
 }
 
-// The V bytes written, as runs per register: loads, moves and clears.
+// The V bytes written, as runs per register: loads, moves, clears, and runs
+// of bytes that all get one value (VFill).
 void FormSerializer::vectorWrites(const std::map<Loc, Dep> &Deps) {
   ByteList Bytes;
   for (const auto &[L, D] : Deps)
@@ -346,10 +348,9 @@ void FormSerializer::vectorWrites(const std::map<Loc, Dep> &Deps) {
       T.HasIn = true;
       T.In = {Span::V, S0->N, S0->B, int64_t(S0->B + (End - I))};
     } else {
-      Transfer Part;
-      Part.Deps.emplace(L, D);
-      unencodable("unsupported", Part);
-      End = I + 1;
+      T.K = Task::VFill;
+      End = Run([&](const Dep &E, int64_t) { return E.Srcs == D.Srcs; });
+      T.Val = valueOf(D.Srcs);
     }
     T.Out = {Span::V, L.N, L.B, int64_t(L.B + (End - I))};
     T.Len = unsigned(End - I);
@@ -885,6 +886,18 @@ void FormSerializer::emit(int I) {
   case Task::VClear:
     put(word::vmove(VD, VZeroField, unsigned(T.Out.Lo), 0, T.Len, false));
     break;
+  case Task::VFill: {
+    SmallVector<uint32_t, 2> Xs;
+    for (unsigned N : T.Val.Regs)
+      Xs.push_back(xreg(N));
+    for (int P : T.Provs)
+      Xs.push_back(provReg(P));
+    assert(Xs.size() <= 2 && "HBNG: a V fill from more than two registers");
+    put(word::vx(word::VFromX, VD, Xs.size() > 0 ? Xs[0] : ZeroField,
+                 Xs.size() > 1 ? Xs[1] : ZeroField, unsigned(T.Out.Lo),
+                 T.Len));
+    break;
+  }
   case Task::VCopy: {
     uint32_t VT = vtemp(T.InProv >= 0 ? T.InProv : I);
     if (T.InProv < 0)
@@ -960,12 +973,14 @@ Serialized FormSerializer::run(const Transfer &T) {
   memoryWrites(T.Deps);
   vectorWrites(T.Deps);
   mergeClears();
-  if (!R.ok())
-    return std::move(R);
   // Values that need a register: a destination's or a temporary.
   for (size_t I = 0; I < Tasks.size(); ++I) {
     const Task &K = Tasks[I];
-    if (K.K != Task::Store || K.Val.empty())
+    bool Needs = (K.K == Task::Store && !K.Val.empty()) ||
+                 (K.K == Task::VFill &&
+                  (K.Val.Regs.size() > 2 || !K.Val.Mems.empty() ||
+                   !K.Val.Vs.empty()));
+    if (!Needs)
       continue;
     Value V = K.Val;
     int P = provider(V);
@@ -1270,13 +1285,30 @@ bool Runner::vreg(uint32_t W, const Ext &E) {
         (*D)[K].clear();
     return true;
   }
-  if (Op != word::VToX)
+  if (Op == word::VGroup)
     return fail("V operation " + Twine(Op));
   if (W >> 2 & 1)
     return fail("bad FROMX/TOX word");
   unsigned S = W >> 7 & 15, N = (W >> 3 & 15) + 1;
   if (S + N > 16)
     return fail("V bytes beyond 16");
+  if (Op == word::VFromX) {
+    LocSet *A = xf(word::fieldA(W), false);
+    if (!A)
+      return false;
+    LocSet U = *A;
+    LocSet *B = xf(word::fieldB(W), false);
+    if (!B)
+      return false;
+    U.insert(B->begin(), B->end());
+    auto *D = vf(word::fieldD(W), true);
+    if (!D)
+      return false;
+    for (unsigned K = 0; K < N; ++K)
+      (*D)[S + K] = U;
+    return true;
+  }
+  // TOX
   auto *A = vf(word::fieldA(W), false);
   LocSet *B = xf(word::fieldB(W), false);
   if (!A || !B)
