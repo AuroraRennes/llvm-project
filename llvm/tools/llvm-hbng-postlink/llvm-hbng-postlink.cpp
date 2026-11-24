@@ -20,7 +20,9 @@
 //     (a call or system call that does not return: reaching it would trap);
 //   - executable code without an entry, other than padding (nop, udf) and the
 //     ranges declared in .hbngskip;
-//   - objects with different annotation formats.
+//   - objects with different annotation formats;
+//   - with text annotations, a word count; with binary ones, words outside
+//     .hbngannot.
 // The layout is in llvm/Support/HBNGFormat.h.
 //
 //===----------------------------------------------------------------------===//
@@ -139,6 +141,7 @@ private:
   uint32_t wordAt(uint64_t Addr) const;
   Error readTable(ArrayRef<uint8_t> Data);
   Error readSkips(ArrayRef<uint8_t> Data);
+  void checkWords(const Range &Annot);
 };
 
 std::string PostLink::where(uint64_t Addr) const {
@@ -200,6 +203,19 @@ Error PostLink::readSkips(ArrayRef<uint8_t> Data) {
     Skips.push_back({endian::read32le(Data.data() + Off),
                      endian::read32le(Data.data() + Off + 4)});
   return Error::success();
+}
+
+// The words of each block inside .hbngannot.
+void PostLink::checkWords(const Range &Annot) {
+  bool Binary = Format == hbng::AnnotFormat::Binary;
+  for (const Entry &E : Entries) {
+    if (!Binary && E.NumWords)
+      error("block at " + where(E.Addr) +
+            " has a word count with text annotations");
+    if (Binary && (E.Annot % 4 || E.Annot + 4 * uint64_t(E.NumWords) > Annot.End))
+      error("block at " + where(E.Addr) + ": " + Twine(E.NumWords) +
+            " words at " + hex(E.Annot) + " outside " + hbng::AnnotSection);
+  }
 }
 
 Error PostLink::run(SmallVectorImpl<char> &Table,
@@ -290,12 +306,16 @@ Error PostLink::run(SmallVectorImpl<char> &Table,
     else if (!C || E.end() > C->end())
       error("block at " + where(E.Addr) +
             " is not inside an executable section");
+    if (E.NumSends > hbng::MaxBlockSends)
+      error("block at " + where(E.Addr) + " has " + Twine(E.NumSends) +
+            " sends, more than " + Twine(hbng::MaxBlockSends));
     if (E.Annot < Annot->Start || E.Annot >= Annot->End)
       error("block at " + where(E.Addr) + ": annotations at " + hex(E.Annot) +
             " outside " + hbng::AnnotSection);
   }
   if (NumErrors)
     return Error::success();
+  checkWords(*Annot);
 
   for (size_t I = 0; I < Entries.size(); ++I) {
     const Entry &E = Entries[I];
