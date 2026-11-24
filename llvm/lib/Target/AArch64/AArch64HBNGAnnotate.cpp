@@ -2,6 +2,7 @@
 #include "AArch64HBNGAnnotation.h"
 #include "AArch64HBNGBlockForms.h"
 #include "AArch64HBNGMemAccess.h"
+#include "AArch64HBNGSerialize.h"
 #include "AArch64InstrInfo.h"
 #include "AArch64MachineFunctionInfo.h"
 #include "AArch64Subtarget.h"
@@ -38,6 +39,49 @@ static cl::opt<bool> BlockForms(
     cl::desc("Annotate each block as forms, runs of instructions composed"));
 
 STATISTIC(NumSendSplits, "Blocks ended before their 33rd send");
+
+static cl::opt<std::string> AnnotFormat(
+    "hbng-annot-format", cl::Hidden, cl::init("text"),
+    cl::desc("The annotations' format: text, or binary (the coprocessor's "
+             "words)"));
+
+namespace {
+// A block's words: its forms'.
+struct BlockWords {
+  std::vector<hbng::Form> Forms;
+  std::vector<hbng::Serialized> Words;
+  // Why the block can't be encoded.
+  std::vector<std::string> Failed;
+};
+} // namespace
+
+static bool serializeForms(hbng::TermPool &Pool, ArrayRef<hbng::Form> Forms,
+                           BlockWords &B, std::vector<std::string> &Failed) {
+  B.Words.clear();
+  for (const hbng::Form &F : Forms) {
+    hbng::Serialized S = hbng::serialize(Pool, F.T);
+    if (!S.ok()) {
+      Failed = S.Unencodable;
+      return false;
+    }
+    B.Words.push_back(std::move(S));
+  }
+  return true;
+}
+
+static BlockWords serializeBlock(hbng::TermPool &Pool,
+                                 const std::optional<std::vector<hbng::Form>>
+                                     &Forms) {
+  BlockWords B;
+  if (!Forms) {
+    B.Failed = {"no forms (-hbng-block-forms)"};
+    return B;
+  }
+  B.Forms = *Forms;
+  if (!serializeForms(Pool, B.Forms, B, B.Failed))
+    B.Words.clear();
+  return B;
+}
 
 //===----------------------------------------------------------------------===//
 // Helper generator functions
@@ -1867,14 +1911,20 @@ bool AArch64HBNGAnnotate::runOnMachineFunction(MachineFunction &MF) {
     }
 
     // A block's text: for each instruction (or each form, with block forms),
-    // "@<offset>" then its statements; then END. A block with no instruction (only pseudos that emit nothing)
-    // has no text, and the block table leaves it out (see
-    // emitHBNGBasicBlockTableSection).
+    // "@<offset>" then its statements; then END. A block with no instruction
+    // (only pseudos that emit nothing) has no text, and the block table leaves
+    // it out (see emitHBNGBasicBlockTableSection). With binary annotations,
+    // the block's words instead.
+    bool Binary = AnnotFormat == "binary";
+    if (!Binary && AnnotFormat != "text")
+      report_fatal_error(Twine("HBNG: unknown annotation format ") + AnnotFormat);
     std::optional<hbng::BlockForms> Composer;
     if (BlockForms)
       Composer.emplace(Terms);
     for (const auto &[Index, Groups] : Blocks) {
-      std::vector<std::string> &Text = FI->BBAnnotationInfos[Index].Annotations;
+      HBNGAnnotationInfo &Info = FI->BBAnnotationInfos[Index];
+      Info.Binary = Binary;
+      std::vector<std::string> Text;
       auto Print = [&](unsigned Offset, const hbng::Transfer &T) {
         Text.push_back("@" + std::to_string(Offset) + "\n");
         std::string Statements = hbng::printTransfer(Terms, T);
@@ -1886,14 +1936,34 @@ bool AArch64HBNGAnnotate::runOnMachineFunction(MachineFunction &MF) {
       std::optional<std::vector<hbng::Form>> Forms;
       if (Composer && !Groups.empty() && !(Forms = Composer->compose(Groups)))
         ++NumBlockFormFallbacks;
-      if (Forms)
-        for (const hbng::Form &F : *Forms)
-          Print(F.Offset, F.T);
-      else
-        for (size_t I = 0; I < Groups.size(); ++I)
-          Print(4 * I, Groups[I].T);
-      if (!Groups.empty())
-        Text.push_back("END\n");
+      if (!Binary) {
+        if (Forms)
+          for (const hbng::Form &F : *Forms)
+            Print(F.Offset, F.T);
+        else
+          for (size_t I = 0; I < Groups.size(); ++I)
+            Print(4 * I, Groups[I].T);
+        if (!Groups.empty())
+          Text.push_back("END\n");
+      }
+      StringRef Block = Info.BBSymbol->getName();
+      if (Groups.empty() || !Binary) {
+        Info.Annotations = std::move(Text);
+        continue;
+      }
+      BlockWords B = serializeBlock(Terms, Forms);
+      if (!B.Failed.empty()) {
+        std::string Why;
+        for (const std::string &F : B.Failed)
+          Why += "\n  " + F;
+        report_fatal_error("HBNG: the annotations of block " + Block +
+                           " can't be encoded:" + Why);
+      }
+      for (const hbng::Serialized &S : B.Words)
+        Info.Words.insert(Info.Words.end(), S.Words.begin(), S.Words.end());
+      if (Info.Words.size() > UINT16_MAX || Info.NumInstrs > UINT16_MAX)
+        report_fatal_error("HBNG: block " + Block +
+                           " has too many words for the block table");
     }
     Terms.clear();
     // Notify if the content has changed

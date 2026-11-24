@@ -1185,16 +1185,24 @@ void AArch64AsmPrinter::emitFunctionBodyEnd() {
 
 void AArch64AsmPrinter::emitHBNGAnnotationSection(Module &M) {
   // HBNG: Switch to the .hbngannot section
-  if (!HBNGAnnotationInfos.empty()) {
-    OutStreamer->switchSection(OutContext.getObjectFileInfo()->getHBNGAnnotationSection());
-    for (auto &AnnotationInfo : HBNGAnnotationInfos) {
-      if (AnnotationInfo.Annotations.empty())
-        continue; // a block with no instruction
-      OutStreamer->emitLabel(AnnotationInfo.BBAnnotSymbol);
-      for (std::string Annotation : AnnotationInfo.Annotations) {
+  if (HBNGAnnotationInfos.empty())
+    return;
+  OutStreamer->switchSection(
+      OutContext.getObjectFileInfo()->getHBNGAnnotationSection());
+  bool Binary = HBNGAnnotationInfos.front().Binary;
+  if (Binary)
+    OutStreamer->emitValueToAlignment(Align(4));
+  for (auto &AnnotationInfo : HBNGAnnotationInfos) {
+    if (!AnnotationInfo.NumInstrs)
+      continue; // a block with no instruction
+    OutStreamer->emitLabel(AnnotationInfo.BBAnnotSymbol);
+    if (!Binary) {
+      for (const std::string &Annotation : AnnotationInfo.Annotations)
         OutStreamer->emitBytes(Annotation);
-      }
+      continue;
     }
+    for (uint32_t Word : AnnotationInfo.Words)
+      OutStreamer->emitIntValueInHex(Word, 4);
   }
 }
 

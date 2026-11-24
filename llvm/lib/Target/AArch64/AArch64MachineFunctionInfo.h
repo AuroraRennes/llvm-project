@@ -56,6 +56,7 @@ enum class SignReturnAddress {
 //      (6) EndsInWaypoint: the last instruction is a branch, call, return or
 //                         isb, for which the trace emits an atom
 //      (7) Words:         the binary annotations instead of the text
+//                         (-hbng-annot-format=binary)
 struct HBNGAnnotationInfo {
   MCSymbol *BBSymbol;
   MCSymbol *BBAnnotSymbol;
