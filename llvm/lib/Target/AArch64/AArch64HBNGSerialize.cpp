@@ -87,6 +87,16 @@ struct Exts {
   SmallVector<uint32_t, 4> W;
 };
 
+// The OFFSET words of C: the fewest whose bits hold it, the first signed.
+void offsetWords(int64_t C, SmallVectorImpl<uint32_t> &W) {
+  unsigned N = 1;
+  while (N < 3 && !isIntN(word::ExtPayloadBits * N, C))
+    ++N;
+  for (unsigned I = N; I-- > 0;)
+    W.push_back(word::ext(word::ExtOffset,
+                          uint32_t(uint64_t(C) >> (word::ExtPayloadBits * I))));
+}
+
 const uint32_t ZeroField = word::field(word::ZeroReg, false);
 
 class FormSerializer {
@@ -314,9 +324,10 @@ void FormSerializer::put(uint32_t W, const Exts &E) {
   R.Words.insert(R.Words.end(), E.W.begin(), E.W.end());
 }
 
-// The base and offset field of address A; false if they can't be encoded.
-// The base is SP or FP if the address has one, else a send, else nothing
-// (the address is its offset).
+// The base, offset field and extension words of address A; false if they
+// can't be encoded. The base is SP or FP if the address has one, else a
+// send, else nothing (the address is its offset); every other term is an
+// index, scaled or extended.
 bool FormSerializer::address(Term A, unsigned &Base, int32_t &Off, Exts &E) {
   // A symbol's value code, or NoneCode.
   auto CodeOf = [](StringRef Name) -> unsigned {
@@ -330,35 +341,78 @@ bool FormSerializer::address(Term A, unsigned &Base, int32_t &Off, Exts &E) {
       return I;
     return word::NoneCode;
   };
+  struct Index {
+    unsigned Code;
+    word::IndexExtend Ext = word::ExtendNone;
+    unsigned Shift = 0;
+    bool Neg = false;
+  };
   std::string Why;
   SmallVector<unsigned, 2> Plain;
+  SmallVector<Index, 2> Indices;
   for (const TermPart &P : Pool.parts(A)) {
-    unsigned Code =
-        P.K == TermPart::Symbol ? CodeOf(P.Name) : unsigned(word::NoneCode);
-    if (Code == word::NoneCode || P.Coeff != 1) {
-      Why = "unsupported";
+    if (P.K == TermPart::Masked) {
+      Why = "mask";
       break;
     }
-    Plain.push_back(Code);
+    if (P.K == TermPart::Extend) {
+      auto In = Pool.parts(P.Inner);
+      unsigned Code = word::NoneCode;
+      if (In.size() == 1 && In[0].K == TermPart::Symbol &&
+          In[0].Coeff == 1 && P.Inner.Const == 0)
+        Code = CodeOf(In[0].Name);
+      if (Code == word::NoneCode || P.Coeff != 1 || P.Shift > 7) {
+        Why = "extension";
+        break;
+      }
+      Indices.push_back({Code,
+                         P.ExtKind == Ext::SXTW ? word::ExtendSXTW
+                                                : word::ExtendUXTW,
+                         P.Shift, false});
+      continue;
+    }
+    unsigned Code = CodeOf(P.Name);
+    if (Code == word::NoneCode) {
+      Why = "symbol " + P.Name.str();
+      break;
+    }
+    if (P.Coeff == 1) {
+      Plain.push_back(Code);
+      continue;
+    }
+    bool Neg = int64_t(P.Coeff) < 0;
+    uint64_t Mag = Neg ? -P.Coeff : P.Coeff;
+    if (!isPowerOf2_64(Mag) || Log2_64(Mag) > 7) {
+      Why = "scale";
+      break;
+    }
+    Indices.push_back({Code, word::ExtendNone, unsigned(Log2_64(Mag)), Neg});
   }
   int64_t C = int64_t(A.Const);
-  if (Why.empty() && Plain.size() > 1)
-    Why = "two bases";
-  if (Why.empty() && !isIntN(word::OffBits, C))
-    Why = "offset";
   if (!Why.empty()) {
     Transfer Part;
     Part.Deps.emplace(Loc::mem(A), Dep());
     unencodable("address(" + Why + ")", Part);
     return false;
   }
+
   Base = word::NoneCode;
   auto It = find_if(Plain, [](unsigned Code) { return Code >= word::HeldCode; });
   if (It == Plain.end())
     It = Plain.begin();
-  if (It != Plain.end())
+  if (It != Plain.end()) {
     Base = *It;
-  Off = int32_t(C);
+    Plain.erase(It);
+  }
+  for (unsigned Code : Plain)
+    Indices.push_back({Code});
+  for (const Index &X : Indices)
+    E.W.push_back(word::indexExt(X.Code, X.Ext, X.Shift, X.Neg));
+  Off = 0;
+  if (isIntN(word::OffBits, C))
+    Off = int32_t(C);
+  else
+    offsetWords(C, E.W);
   return true;
 }
 
@@ -566,6 +620,7 @@ public:
 private:
   // A word's extension words.
   struct Ext {
+    SmallVector<uint32_t, 2> Index, Offset;
     std::optional<uint32_t> Length, Align;
   };
   bool fail(const Twine &Why) {
@@ -612,10 +667,16 @@ bool Runner::exts(size_t &I, unsigned Allowed, Ext &E) {
     uint32_t P = word::extPayload(W);
     if (!(Allowed >> K & 1))
       return fail("extension word " + Twine(K) + " after this word");
-    if (Seen >> K & 1)
+    if (K != word::ExtIndex && K != word::ExtOffset && (Seen >> K & 1))
       return fail("two extension words " + Twine(K));
     Seen |= 1u << K;
     switch (K) {
+    case word::ExtIndex:
+      E.Index.push_back(P);
+      break;
+    case word::ExtOffset:
+      E.Offset.push_back(P);
+      break;
     case word::ExtLength:
       E.Length = P;
       break;
@@ -642,13 +703,37 @@ bool Runner::code(unsigned C, Term &A) {
   return true;
 }
 
-// The address of a memory or value word: base, offset, alignment.
+// The address of a memory or value word: base, index terms, offset,
+// alignment.
 bool Runner::address(uint32_t W, const Ext &E, Term &A) {
   unsigned Base = word::memBase(W);
   A = TermPool::constant(0);
   if (Base != word::NoneCode && !code(Base, A))
     return false;
-  A = Pool.plus(A, word::memOff(W));
+  for (uint32_t P : E.Index) {
+    unsigned Kind = P >> 18 & 3, Shift = P >> 15 & 7;
+    Term S;
+    if ((P & 0x3fff) || Kind > word::ExtendSXTW || !code(P >> 20 & 63, S))
+      return fail("bad INDEX word");
+    if (Kind == word::ExtendNone)
+      S = Pool.mul(S, uint64_t(1) << Shift);
+    else
+      S = Pool.ext(S, Kind == word::ExtendSXTW ? hbng::Ext::SXTW
+                                               : hbng::Ext::UXTW,
+                   Shift);
+    if (P >> 14 & 1)
+      S = Pool.neg(S);
+    A = Pool.add(A, S);
+  }
+  int64_t C = word::memOff(W);
+  if (!E.Offset.empty()) {
+    if (C)
+      return fail("an offset and OFFSET words");
+    C = SignExtend64<word::ExtPayloadBits>(E.Offset[0]);
+    for (size_t K = 1; K < E.Offset.size(); ++K)
+      C = int64_t(uint64_t(C) << word::ExtPayloadBits | E.Offset[K]);
+  }
+  A = Pool.plus(A, C);
   if (E.Align) {
     if (*E.Align > 63)
       return fail("bad ALIGN word");
@@ -703,7 +788,8 @@ bool Runner::memory(uint32_t W, const Ext &E) {
 // Runs the word at I and its extension words.
 bool Runner::step(size_t &I) {
   uint32_t W = Words[I++];
-  constexpr unsigned AddrExts = 1u << word::ExtAlign;
+  constexpr unsigned AddrExts =
+      1u << word::ExtIndex | 1u << word::ExtOffset | 1u << word::ExtAlign;
   constexpr unsigned MemExts = AddrExts | 1u << word::ExtLength;
   Ext E;
   switch (word::kindOf(W)) {
