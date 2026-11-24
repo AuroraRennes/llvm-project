@@ -2008,8 +2008,11 @@ bool AArch64HBNGAnnotate::runOnMachineFunction(MachineFunction &MF) {
         report_fatal_error("HBNG: the annotations of block " + Block +
                            " can't be encoded:" + Why);
       }
-      for (hbng::Serialized &S : B.Words) {
+      for (size_t F = 0; F < B.Forms.size(); ++F) {
+        hbng::Serialized &S = B.Words[F];
         unsigned First = Info.Words.size();
+        Info.FormStarts.push_back(
+            {uint16_t(B.Forms[F].Offset / 4), uint16_t(First)});
         for (const hbng::Lo12Fixup &X : S.Fixups) {
           const MachineInstr &MI = *BG.MIs[X.Offset / 4];
           const MachineOperand *MO = lo12Operand(MI);

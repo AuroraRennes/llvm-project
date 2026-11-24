@@ -1258,7 +1258,8 @@ void AArch64AsmPrinter::emitHBNGBasicBlockTableSection() {
   }
 }
 
-// The object's annotation format, one byte, in a section that is not loaded.
+// The object's annotation format, one byte, and with binary annotations
+// where each form starts, in sections that are not loaded.
 void AArch64AsmPrinter::emitHBNGFormSections() {
   if (HBNGAnnotationInfos.empty())
     return;
@@ -1268,6 +1269,23 @@ void AArch64AsmPrinter::emitHBNGFormSections() {
   OutStreamer->emitIntValue(
       uint8_t(Binary ? hbng::AnnotFormat::Binary : hbng::AnnotFormat::Text),
       1);
+  if (!Binary)
+    return;
+  OutStreamer->switchSection(
+      OutContext.getELFSection(hbng::FormsSection, ELF::SHT_PROGBITS, 0));
+  OutStreamer->emitValueToAlignment(Align(4));
+  for (auto &AnnotationInfo : HBNGAnnotationInfos) {
+    if (!AnnotationInfo.NumInstrs)
+      continue;
+    OutStreamer->emitValue(
+        MCSymbolRefExpr::create(AnnotationInfo.BBSymbol, OutContext), 4);
+    OutStreamer->emitIntValue(AnnotationInfo.FormStarts.size(), 2);
+    for (auto [Instr, Word] : AnnotationInfo.FormStarts) {
+      OutStreamer->emitIntValue(Instr, 2);
+      OutStreamer->emitIntValue(Word, 2);
+    }
+    OutStreamer->emitValueToAlignment(Align(4));
+  }
 }
 
 // The untracked functions' code, as pairs of 32-bit start and end addresses,

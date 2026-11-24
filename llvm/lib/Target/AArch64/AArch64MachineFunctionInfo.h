@@ -56,8 +56,8 @@ enum class SignReturnAddress {
 //                         channel order (twice for an stp)
 //      (6) EndsInWaypoint: the last instruction is a branch, call, return or
 //                         isb, for which the trace emits an atom
-//      (7) Words, Lo12Fixups: the binary annotations instead of the text
-//                         (-hbng-annot-format=binary)
+//      (7) Words, Lo12Fixups, FormStarts: the binary annotations instead of
+//                         the text (-hbng-annot-format=binary)
 struct HBNGAnnotationInfo {
   MCSymbol *BBSymbol;
   MCSymbol *BBAnnotSymbol;
@@ -78,6 +78,8 @@ struct HBNGAnnotationInfo {
   bool Binary = false;
   std::vector<uint32_t> Words;
   std::vector<Lo12Fixup> Lo12Fixups;
+  // Each form's first instruction and first word in the block.
+  std::vector<std::pair<uint16_t, uint16_t>> FormStarts;
 };
 
 /// AArch64FunctionInfo - This class is derived from MachineFunctionInfo and

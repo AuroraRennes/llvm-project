@@ -22,7 +22,8 @@
 //     ranges declared in .hbngskip;
 //   - objects with different annotation formats;
 //   - with text annotations, a word count; with binary ones, words outside
-//     .hbngannot.
+//     .hbngannot, or forms (.hbngforms) that don't start at the block's first
+//     instruction and word or don't go forward through them.
 // The layout is in llvm/Support/HBNGFormat.h.
 //
 //===----------------------------------------------------------------------===//
@@ -141,7 +142,8 @@ private:
   uint32_t wordAt(uint64_t Addr) const;
   Error readTable(ArrayRef<uint8_t> Data);
   Error readSkips(ArrayRef<uint8_t> Data);
-  void checkWords(const Range &Annot);
+  void checkWords(const Range &Annot, ArrayRef<uint8_t> AnnotData,
+                  ArrayRef<uint8_t> Forms);
 };
 
 std::string PostLink::where(uint64_t Addr) const {
@@ -205,10 +207,16 @@ Error PostLink::readSkips(ArrayRef<uint8_t> Data) {
   return Error::success();
 }
 
-// The words of each block inside .hbngannot.
-void PostLink::checkWords(const Range &Annot) {
+// The words of each block inside .hbngannot, and, with binary annotations,
+// its forms: one record per block, the first form at the block's first
+// instruction and word, the next ones further in the block (a form with no
+// words starts where the next one does).
+void PostLink::checkWords(const Range &Annot, ArrayRef<uint8_t> AnnotData,
+                          ArrayRef<uint8_t> Forms) {
   bool Binary = Format == hbng::AnnotFormat::Binary;
+  std::map<uint64_t, const Entry *> ByAddr;
   for (const Entry &E : Entries) {
+    ByAddr[E.Addr] = &E;
     if (!Binary && E.NumWords)
       error("block at " + where(E.Addr) +
             " has a word count with text annotations");
@@ -216,6 +224,64 @@ void PostLink::checkWords(const Range &Annot) {
       error("block at " + where(E.Addr) + ": " + Twine(E.NumWords) +
             " words at " + hex(E.Annot) + " outside " + hbng::AnnotSection);
   }
+  if (!Binary)
+    return;
+  std::map<uint64_t, bool> Seen;
+  size_t Off = 0;
+  while (Off < Forms.size()) {
+    if (Forms.size() - Off < 6) {
+      error(Twine("truncated ") + hbng::FormsSection);
+      return;
+    }
+    const uint8_t *P = Forms.data() + Off;
+    uint64_t Addr = endian::read32le(P);
+    unsigned N = endian::read16le(P + 4);
+    size_t Size = alignTo(6 + 4 * N, 4);
+    if (Forms.size() - Off < Size) {
+      error(Twine("truncated ") + hbng::FormsSection);
+      return;
+    }
+    Off += Size;
+    auto It = ByAddr.find(Addr);
+    if (It == ByAddr.end()) {
+      error(Twine(hbng::FormsSection) + " names no block at " + where(Addr));
+      continue;
+    }
+    if (!Seen.try_emplace(Addr, true).second) {
+      error("block at " + where(Addr) + " has two records in " +
+            hbng::FormsSection);
+      continue;
+    }
+    const Entry &E = *It->second;
+    bool Ok = N > 0;
+    unsigned PrevI = 0, PrevW = 0;
+    for (unsigned F = 0; F < N && Ok; ++F) {
+      unsigned I = endian::read16le(P + 6 + 4 * F);
+      unsigned W = endian::read16le(P + 8 + 4 * F);
+      Ok = F == 0 ? I == 0 && W == 0
+                  : I > PrevI && I < E.Count && W >= PrevW &&
+                        W <= E.NumWords;
+      // A form's first word is not an extension word: those belong to the
+      // word before them.
+      uint64_t At = E.Annot - Annot.Start + 4 * uint64_t(W);
+      if (Ok && W < E.NumWords && At + 4 <= AnnotData.size() &&
+          hbng::word::kindOf(endian::read32le(AnnotData.data() + At)) ==
+              hbng::word::KindExt) {
+        error("block at " + where(Addr) + ": form " + Twine(F) +
+              " starts with an extension word");
+        break;
+      }
+      PrevI = I;
+      PrevW = W;
+    }
+    if (!Ok)
+      error("block at " + where(Addr) + ": its forms in " +
+            hbng::FormsSection + " don't cover its instructions and words");
+  }
+  for (const Entry &E : Entries)
+    if (!Seen.count(E.Addr))
+      error("block at " + where(E.Addr) + " has no record in " +
+            hbng::FormsSection);
 }
 
 Error PostLink::run(SmallVectorImpl<char> &Table,
@@ -228,8 +294,9 @@ Error PostLink::run(SmallVectorImpl<char> &Table,
   auto Sections = ELF.sections();
   if (!Sections)
     return Sections.takeError();
-  std::optional<ArrayRef<uint8_t>> TableData, SkipData, FormatData;
+  std::optional<ArrayRef<uint8_t>> TableData, SkipData, FormatData, FormsData;
   std::optional<Range> Annot;
+  ArrayRef<uint8_t> AnnotData;
   for (const auto &Sec : *Sections) {
     Expected<StringRef> Name = ELF.getSectionName(Sec);
     if (!Name)
@@ -252,14 +319,19 @@ Error PostLink::run(SmallVectorImpl<char> &Table,
         return Data.takeError();
       (*Name == hbng::TableSection ? TableData : SkipData) = *Data;
     }
-    if (*Name == hbng::FormatSection) {
+    if (*Name == hbng::FormatSection || *Name == hbng::FormsSection) {
       auto Data = ELF.getSectionContents(Sec);
       if (!Data)
         return Data.takeError();
-      FormatData = *Data;
+      (*Name == hbng::FormatSection ? FormatData : FormsData) = *Data;
     }
-    if (*Name == hbng::AnnotSection)
+    if (*Name == hbng::AnnotSection) {
       Annot = Range{Sec.sh_addr, Sec.sh_addr + Sec.sh_size};
+      auto Data = ELF.getSectionContents(Sec);
+      if (!Data)
+        return Data.takeError();
+      AnnotData = *Data;
+    }
   }
   if (!TableData)
     return createStringError(Twine("no ") + hbng::TableSection);
@@ -315,7 +387,7 @@ Error PostLink::run(SmallVectorImpl<char> &Table,
   }
   if (NumErrors)
     return Error::success();
-  checkWords(*Annot);
+  checkWords(*Annot, AnnotData, FormsData ? *FormsData : ArrayRef<uint8_t>());
 
   for (size_t I = 0; I < Entries.size(); ++I) {
     const Entry &E = Entries[I];

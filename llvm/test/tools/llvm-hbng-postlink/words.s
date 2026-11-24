@@ -1,6 +1,8 @@
 # REQUIRES: aarch64-registered-target, ld.lld
 ## llvm-hbng-postlink with binary annotations: the objects' .hbngfmt bytes give
-## .hbnginfo's format and are removed; each block's words lie in .hbngannot.
+## .hbnginfo's format and are removed; each block's words lie in .hbngannot,
+## and its forms in .hbngforms start at its first instruction and word and go
+## forward.
 
 # RUN: echo 'SECTIONS { . = 0x10000; .text : { *(.text) } . = 0x20000; \
 # RUN:   .hbngannot : { *(.hbngannot) } .hbngbbt : { *(.hbngbbt) } }' > %t.lds
@@ -13,6 +15,8 @@
 ## Version 2, binary annotations.
 # CHECK:      Hex dump of section '.hbnginfo':
 # CHECK-NEXT: 0x00000000 02000100
+# SECTIONS-NOT: .hbngfmt
+# SECTIONS:     .hbngforms
 # SECTIONS-NOT: .hbngfmt
 
 ## One object with text annotations among binary ones.
@@ -30,6 +34,32 @@
 # RUN: ld.lld -T %t.lds %t.outside.o -o %t.outside
 # RUN: not llvm-hbng-postlink %t.outside -o /dev/null 2>&1 | FileCheck %s --check-prefix=OUTSIDE
 # OUTSIDE: error: {{.*}}: block at 0x00010008 (g): 2 words at 0x20004 outside .hbngannot
+
+# RUN: llvm-mc -filetype=obj -triple=aarch64 --defsym NORECORD=1 %s -o %t.norecord.o
+# RUN: ld.lld -T %t.lds %t.norecord.o -o %t.norecord
+# RUN: not llvm-hbng-postlink %t.norecord -o /dev/null 2>&1 | FileCheck %s --check-prefix=NORECORD
+# NORECORD: error: {{.*}}: block at 0x00010008 (g) has no record in .hbngforms
+
+# RUN: llvm-mc -filetype=obj -triple=aarch64 --defsym BACKWARD=1 %s -o %t.backward.o
+# RUN: ld.lld -T %t.lds %t.backward.o -o %t.backward
+# RUN: not llvm-hbng-postlink %t.backward -o /dev/null 2>&1 | FileCheck %s --check-prefix=BACKWARD
+# BACKWARD: error: {{.*}}: block at 0x00010000 (f): its forms in .hbngforms don't cover its instructions and words
+
+# RUN: llvm-mc -filetype=obj -triple=aarch64 --defsym TWICE=1 %s -o %t.twice.o
+# RUN: ld.lld -T %t.lds %t.twice.o -o %t.twice
+# RUN: not llvm-hbng-postlink %t.twice -o /dev/null 2>&1 | FileCheck %s --check-prefix=TWICE
+# TWICE: error: {{.*}}: block at 0x00010008 (g) has two records in .hbngforms
+
+# RUN: llvm-mc -filetype=obj -triple=aarch64 --defsym NOBLOCK=1 %s -o %t.noblock.o
+# RUN: ld.lld -T %t.lds %t.noblock.o -o %t.noblock
+# RUN: not llvm-hbng-postlink %t.noblock -o /dev/null 2>&1 | FileCheck %s --check-prefix=NOBLOCK
+# NOBLOCK: error: {{.*}}: .hbngforms names no block at 0x00010004 (f+0x4)
+
+## A form starting at an extension word, which belongs to the word before it.
+# RUN: llvm-mc -filetype=obj -triple=aarch64 --defsym EXTFORM=1 %s -o %t.extform.o
+# RUN: ld.lld -T %t.lds %t.extform.o -o %t.extform
+# RUN: not llvm-hbng-postlink %t.extform -o /dev/null 2>&1 | FileCheck %s --check-prefix=EXTFORM
+# EXTFORM: error: {{.*}}: block at 0x00010008 (g): form 1 starts with an extension word
 
 ## A block with more sends than the value codes name.
 # RUN: llvm-mc -filetype=obj -triple=aarch64 --defsym MANYSENDS=1 %s -o %t.manysends.o
@@ -60,6 +90,22 @@
   .popsection
 .endm
 
+.macro forms block, starts:vararg
+  .pushsection .hbngforms,"",@progbits
+  .balign 4
+  .word \block
+  .set .Lnforms, 0
+  .irp s, \starts
+  .set .Lnforms, .Lnforms + 1
+  .endr
+  .hword .Lnforms / 2
+  .irp s, \starts
+  .hword \s
+  .endr
+  .balign 4
+  .popsection
+.endm
+
 .ifdef TEXT
 .text
 .globl f
@@ -75,8 +121,8 @@ fa:
   .byte 0
 .else
 
-## f: mov x1, #0 (one word) then ret; g: ldr x0, [x1] and ret, two words
-## (send, then the load).
+## f: mov x1, #0 (one word) then ret, one form each; g: ldr x0, [x1] and ret,
+## the two in one form of two words (send, then the load).
 .text
 .globl _start
 .type _start,%function
@@ -97,7 +143,11 @@ fa:
 ga:
   .word 0x20006000      // X0 <- M[S0 .. +8]
 .ifndef OUTSIDE
+.ifdef EXTFORM
+  .word 0xe8000010      // OFFSET 16
+.else
   .word 0x00000000      // X0 <- X0 | X0
+.endif
 .endif
 
 .section .hbngfmt,"",@progbits
@@ -108,5 +158,23 @@ ga:
   entry g, ga, 2, 1, 2, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
 .else
   entry g, ga, 2, 1, 2, 0
+.endif
+.ifdef BACKWARD
+  forms f, 1,0, 0,1
+.else
+  forms f, 0,0, 1,1
+.endif
+.ifdef EXTFORM
+  forms g, 0,0, 1,1
+.else
+.ifndef NORECORD
+  forms g, 0,0
+.endif
+.endif
+.ifdef TWICE
+  forms g, 0,0
+.endif
+.ifdef NOBLOCK
+  forms f + 4, 0,0
 .endif
 .endif

@@ -33,6 +33,10 @@
 // .hbngfmt, in each object, not loaded: one byte, its AnnotFormat. The
 // post-link step checks that they agree and replaces them with .hbnginfo.
 //
+// .hbngforms, not loaded, binary annotations only: per block, uint32_t
+// BlockAddr; uint16_t NumForms; then per form uint16_t its first
+// instruction's index and uint16_t its first word's index; padding to 4.
+//
 // The annotations of a binary build are 32-bit little-endian words, kind in
 // bits 31:29 (namespace word below). The words of a block run in order; an
 // extension word (kind 7) belongs to the last word of another kind before it.
@@ -59,6 +63,7 @@ constexpr const char *IndexSection = ".hbngidx";
 constexpr const char *SkipSection = ".hbngskip";
 constexpr const char *InfoSection = ".hbnginfo";
 constexpr const char *FormatSection = ".hbngfmt";
+constexpr const char *FormsSection = ".hbngforms";
 
 constexpr unsigned EntryAlign = 4;
 /// The fixed part of an entry: two addresses, the count, the send count and

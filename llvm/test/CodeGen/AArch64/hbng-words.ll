@@ -1,6 +1,6 @@
-; Binary annotations: each block's words, the relocation of each LO12 word
-; and the word count in the block table. Every form's words are run and
-; compared with the form (-hbng-serialize-verify).
+; Binary annotations: each block's words, the relocation of each LO12 word,
+; the word count in the block table and the form starts in .hbngforms. Every
+; form's words are run and compared with the form (-hbng-serialize-verify).
 ; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-block-forms -hbng-annot-format=binary -hbng-serialize-verify -O2 < %s | FileCheck %s
 ; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-block-forms -hbng-annot-format=binary -O2 -filetype=obj < %s | llvm-readobj -r - | FileCheck %s --check-prefix=RELOC
 ; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-annot-format=binary -hbng-serialize-verify -O2 < %s | FileCheck %s --check-prefix=ONE
@@ -135,6 +135,22 @@
 ; CHECK:       .section .hbngfmt,"",@progbits
 ; CHECK-NEXT:  .byte 1
 ;
+; Where each form starts: lo12 is two forms, the second at instruction 14
+; and word 12; sys is the instructions before svc, then svc.
+; CHECK-LABEL: .section .hbngforms,"",@progbits
+; CHECK:       .word HBNG_lo12
+; CHECK-NEXT:  .hword 2
+; CHECK-NEXT:  .hword 0
+; CHECK-NEXT:  .hword 0
+; CHECK-NEXT:  .hword 14
+; CHECK-NEXT:  .hword 12
+; CHECK:       .word HBNG_sys
+; CHECK-NEXT:  .hword 2
+; CHECK-NEXT:  .hword 0
+; CHECK-NEXT:  .hword 0
+; CHECK-NEXT:  .hword 1
+; CHECK-NEXT:  .hword 1
+;
 ; RELOC:       Section ({{[0-9]+}}) .rela.hbngannot {
 ; RELOC-NEXT:    0x50 R_AARCH64_ADD_ABS_LO12_NC s 0x0
 ; RELOC-NEXT:    0x70 R_AARCH64_ADD_ABS_LO12_NC s 0x0
@@ -147,6 +163,9 @@
 ; ONE-NEXT:    .word 0x8001000
 ; ONE-NEXT:    .word 0x88000
 ; ONE-NEXT:    .word 0x48006000
+; ONE-LABEL:   .section .hbngforms,"",@progbits
+; ONE:         .word HBNG_reuse
+; ONE-NEXT:    .hword 5
 
 @g = dso_local global [600 x i64] zeroinitializer
 @s = internal global i32 0
