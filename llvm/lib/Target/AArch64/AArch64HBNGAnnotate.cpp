@@ -39,6 +39,8 @@ static cl::opt<bool> BlockForms(
     "hbng-block-forms", cl::Hidden, cl::init(false),
     cl::desc("Annotate each block as forms, runs of instructions composed"));
 
+STATISTIC(NumWordFallbacks,
+          "Blocks serialized per instruction: a form can't be encoded");
 STATISTIC(NumSendSplits, "Blocks ended before their 33rd send");
 
 static cl::opt<std::string> AnnotFormat(
@@ -51,12 +53,14 @@ static cl::opt<bool> SerializeVerify(
     cl::desc("Run each form's words and compare them with the form"));
 
 namespace {
-// A block's words: its forms'.
+// A block's words: its forms', or each instruction's when a form can't be
+// encoded.
 struct BlockWords {
   std::vector<hbng::Form> Forms;
   std::vector<hbng::Serialized> Words;
-  // Why the block can't be encoded.
-  std::vector<std::string> Failed;
+  bool PerInstr = false;
+  // Why the forms fell back, and why the block can't be encoded at all.
+  std::vector<std::string> FormsFailed, Failed;
 };
 } // namespace
 
@@ -94,13 +98,23 @@ static bool serializeForms(hbng::TermPool &Pool, ArrayRef<hbng::Form> Forms,
 static BlockWords serializeBlock(hbng::TermPool &Pool,
                                  const std::optional<std::vector<hbng::Form>>
                                      &Forms,
+                                 ArrayRef<hbng::Group> Groups,
                                  StringRef Block) {
   BlockWords B;
-  if (!Forms) {
-    B.Failed = {"no forms (-hbng-block-forms)"};
+  if (Forms && serializeForms(Pool, *Forms, B, B.FormsFailed, Block)) {
+    B.Forms = *Forms;
     return B;
   }
-  B.Forms = *Forms;
+  B.PerInstr = true;
+  if (Forms)
+    ++NumWordFallbacks;
+  std::optional<std::vector<hbng::Form>> One =
+      hbng::BlockForms(Pool).compose(Groups, /*Merge=*/false);
+  if (!One) {
+    B.Failed = {"unpaired -"};
+    return B;
+  }
+  B.Forms = *One;
   if (!serializeForms(Pool, B.Forms, B, B.Failed, Block))
     B.Words.clear();
   return B;
@@ -1982,7 +1996,7 @@ bool AArch64HBNGAnnotate::runOnMachineFunction(MachineFunction &MF) {
         Info.Annotations = std::move(Text);
         continue;
       }
-      BlockWords B = serializeBlock(Terms, Forms, Block);
+      BlockWords B = serializeBlock(Terms, Forms, Groups, Block);
       if (!Binary) {
         Info.Annotations = std::move(Text);
         continue;

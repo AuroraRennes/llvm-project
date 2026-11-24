@@ -194,7 +194,8 @@ bool BlockForms::then(Transfer &F, const Transfer &Next) {
   return true;
 }
 
-std::optional<std::vector<Form>> BlockForms::compose(ArrayRef<Group> Groups) {
+std::optional<std::vector<Form>> BlockForms::compose(ArrayRef<Group> Groups,
+                                                     bool Merge) {
   std::vector<Pairing> Pair = pairSends(Groups);
   std::vector<Form> Forms;
   bool Open = false;
@@ -244,7 +245,7 @@ std::optional<std::vector<Form>> BlockForms::compose(ArrayRef<Group> Groups) {
       Open = false;
       continue;
     }
-    if (Open && then(Forms.back().T, Own))
+    if (Merge && Open && then(Forms.back().T, Own))
       continue;
     Forms.push_back({Offset, Transfer()});
     [[maybe_unused]] bool Composed = then(Forms.back().T, Own);

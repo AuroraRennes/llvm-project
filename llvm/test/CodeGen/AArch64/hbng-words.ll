@@ -3,6 +3,7 @@
 ; compared with the form (-hbng-serialize-verify).
 ; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-block-forms -hbng-annot-format=binary -hbng-serialize-verify -O2 < %s | FileCheck %s
 ; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-block-forms -hbng-annot-format=binary -O2 -filetype=obj < %s | llvm-readobj -r - | FileCheck %s --check-prefix=RELOC
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-annot-format=binary -hbng-serialize-verify -O2 < %s | FileCheck %s --check-prefix=ONE
 
 ; Words, kind in the top 3 bits (llvm/Support/HBNGFormat.h); each line says
 ; what the word does, "then:" before its extension words (kind 7).
@@ -137,6 +138,15 @@
 ; RELOC:       Section ({{[0-9]+}}) .rela.hbngannot {
 ; RELOC-NEXT:    0x50 R_AARCH64_ADD_ABS_LO12_NC s 0x0
 ; RELOC-NEXT:    0x70 R_AARCH64_ADD_ABS_LO12_NC s 0x0
+;
+; Per instruction: each instruction its own form.
+; ONE-LABEL:   HBNG_reuse_annot:
+;   X8 <- X0 | X1
+;   X0 <- X8 | X2
+;   M[S0 .. +8] <- X8
+; ONE-NEXT:    .word 0x8001000
+; ONE-NEXT:    .word 0x88000
+; ONE-NEXT:    .word 0x48006000
 
 @g = dso_local global [600 x i64] zeroinitializer
 @s = internal global i32 0

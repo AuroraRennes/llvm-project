@@ -28,8 +28,10 @@ public:
   explicit BlockForms(TermPool &Pool);
 
   // The forms of a block whose group k is the instruction at offset 4k, or
-  // nothing when a register a term reads has no send to name it.
-  std::optional<std::vector<Form>> compose(ArrayRef<Group> Groups);
+  // nothing when a register a term reads has no send to name it. Without
+  // Merge, each group is its own form, its registers named the same way.
+  std::optional<std::vector<Form>> compose(ArrayRef<Group> Groups,
+                                           bool Merge = true);
 
 private:
   TermPool &Pool;
