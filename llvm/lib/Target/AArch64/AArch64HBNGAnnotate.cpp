@@ -22,7 +22,10 @@
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/HBNGFormat.h"
+#include "llvm/Support/Path.h"
+#include "llvm/Support/Process.h"
 #include "llvm/Support/raw_ostream.h"
 #include "MCTargetDesc/AArch64AddressingModes.h"
 #include "MCTargetDesc/AArch64MCTargetDesc.h"
@@ -43,6 +46,11 @@ STATISTIC(NumWordFallbacks,
           "Blocks serialized per instruction: a form can't be encoded");
 STATISTIC(NumSendSplits, "Blocks ended before their 33rd send");
 
+static cl::opt<std::string> SerializeReport(
+    "hbng-serialize-report", cl::Hidden,
+    cl::desc("Report the words of each block's annotations, into a file per "
+             "process in this directory"));
+
 static cl::opt<std::string> AnnotFormat(
     "hbng-annot-format", cl::Hidden, cl::init("text"),
     cl::desc("The annotations' format: text, or binary (the coprocessor's "
@@ -51,6 +59,20 @@ static cl::opt<std::string> AnnotFormat(
 static cl::opt<bool> SerializeVerify(
     "hbng-serialize-verify", cl::Hidden, cl::init(false),
     cl::desc("Run each form's words and compare them with the form"));
+
+// The report's file for this process, opened on first use.
+static raw_ostream &serializeReport() {
+  static std::unique_ptr<raw_fd_ostream> OS = [] {
+    SmallString<128> Path(SerializeReport);
+    sys::path::append(Path, Twine(sys::Process::getProcessId()) + ".txt");
+    std::error_code EC;
+    auto OS = std::make_unique<raw_fd_ostream>(Path, EC, sys::fs::OF_Append);
+    if (EC)
+      report_fatal_error("HBNG: cannot open " + Path + ": " + EC.message());
+    return OS;
+  }();
+  return *OS;
+}
 
 namespace {
 // A block's words: its forms', or each instruction's when a form can't be
@@ -118,6 +140,43 @@ static BlockWords serializeBlock(hbng::TermPool &Pool,
   if (!serializeForms(Pool, B.Forms, B, B.Failed, Block))
     B.Words.clear();
   return B;
+}
+
+// One block's words, its fallback and failures and its memory words:
+//   B <module> <block> <instrs> <sends> <forms> <perinstr> <reg> <load>
+//     <store> <value> <control> <v> <xindex> <xlo12> <xoffset> <xlength>
+//     <xlane> <xalign> <temps> <vtemps> <tempdefs> <sptag> <storeacc>
+//     <vgroup> <text bytes>
+//   F <module> <block> <kind> <statements>    (forms fell back)
+//   U <module> <block> <kind> <statements>    (can't be encoded)
+//   M <module> <block> <X|V> <base> <send> <offset> <size>
+static void reportWords(StringRef Module, StringRef Block, unsigned Instrs,
+                        unsigned Sends, size_t TextBytes, const BlockWords &B) {
+  raw_ostream &OS = serializeReport();
+  std::string Out;
+  raw_string_ostream S(Out);
+  hbng::WordCounts C;
+  for (const std::string &U : B.FormsFailed)
+    S << "F " << Module << " " << Block << " " << U << "\n";
+  for (const std::string &U : B.Failed)
+    S << "U " << Module << " " << Block << " " << U << "\n";
+  for (const hbng::Serialized &W : B.Words) {
+    C.add(W.C);
+    for (const hbng::MemWord &M : W.Mems)
+      S << "M " << Module << " " << Block << " " << (M.IsV ? 'V' : 'X') << " "
+        << M.Base << " " << M.SendIndex << " " << M.Offset << " " << M.Size
+        << "\n";
+  }
+  S << "B " << Module << " " << Block << " " << Instrs << " " << Sends << " "
+    << B.Forms.size() << " " << B.PerInstr;
+  for (unsigned N : {C.Reg, C.Load, C.Store, C.Value, C.Control, C.V, C.XIndex,
+                     C.XLo12, C.XOffset, C.XLength, C.XLane,
+                     C.XAlign, C.Temps, C.VTemps, C.TempDefs, C.SPTag, C.StoreAcc,
+                     C.VGroup})
+    S << " " << N;
+  S << " " << TextBytes << "\n";
+  OS << Out;
+  OS.flush();
 }
 
 //===----------------------------------------------------------------------===//
@@ -1981,7 +2040,7 @@ bool AArch64HBNGAnnotate::runOnMachineFunction(MachineFunction &MF) {
       std::optional<std::vector<hbng::Form>> Forms;
       if (Composer && !Groups.empty() && !(Forms = Composer->compose(Groups)))
         ++NumBlockFormFallbacks;
-      if (!Binary) {
+      if (!Binary || !SerializeReport.empty()) {
         if (Forms)
           for (const hbng::Form &F : *Forms)
             Print(F.Offset, F.T);
@@ -1992,11 +2051,19 @@ bool AArch64HBNGAnnotate::runOnMachineFunction(MachineFunction &MF) {
           Text.push_back("END\n");
       }
       StringRef Block = Info.BBSymbol->getName();
-      if (Groups.empty() || (!Binary && !SerializeVerify)) {
+      if (Groups.empty() ||
+          (!Binary && SerializeReport.empty() && !SerializeVerify)) {
         Info.Annotations = std::move(Text);
         continue;
       }
       BlockWords B = serializeBlock(Terms, Forms, Groups, Block);
+      if (!SerializeReport.empty()) {
+        size_t Bytes = 0;
+        for (const std::string &Line : Text)
+          Bytes += Line.size();
+        reportWords(MF.getFunction().getParent()->getSourceFileName(), Block,
+                    Info.NumInstrs, Info.SendIndices.size(), Bytes, B);
+      }
       if (!Binary) {
         Info.Annotations = std::move(Text);
         continue;

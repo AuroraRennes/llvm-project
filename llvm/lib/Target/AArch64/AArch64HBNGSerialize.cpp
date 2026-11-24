@@ -30,6 +30,27 @@ using namespace llvm::hbng;
 
 #define DEBUG_TYPE "hbng-serialize"
 
+void WordCounts::add(const WordCounts &O) {
+  Reg += O.Reg;
+  Load += O.Load;
+  Store += O.Store;
+  Value += O.Value;
+  Control += O.Control;
+  V += O.V;
+  XIndex += O.XIndex;
+  XLo12 += O.XLo12;
+  XOffset += O.XOffset;
+  XLength += O.XLength;
+  XLane += O.XLane;
+  XAlign += O.XAlign;
+  Temps = std::max(Temps, O.Temps);
+  VTemps = std::max(VTemps, O.VTemps);
+  TempDefs += O.TempDefs;
+  SPTag += O.SPTag;
+  StoreAcc += O.StoreAcc;
+  VGroup += O.VGroup;
+}
+
 namespace {
 
 // Locations: an X register (31: SP's tag), bytes [Lo, Hi) of a V register,
@@ -168,7 +189,8 @@ private:
 
   // Encoding.
   void put(uint32_t W, const Exts &E = {});
-  bool address(Term A, unsigned &Base, int32_t &Off, Exts &E);
+  bool address(Term A, unsigned &Base, int32_t &Off, Exts &E,
+               MemWord *MW = nullptr);
   void emitMem(word::Kind K, uint32_t R, bool Acc, const Span &M,
                unsigned VStart = 0);
   uint32_t xreg(unsigned N);
@@ -745,13 +767,56 @@ bool FormSerializer::allocate(const std::vector<int> &Order) {
       B.push_back(End);
     else
       *Free = End;
+    R.C.TempDefs += T.K != Task::VCopy;
   }
-  return Busy[0].size() <= word::NumTemps && Busy[1].size() <= word::NumTemps;
+  R.C.Temps = Busy[0].size();
+  R.C.VTemps = Busy[1].size();
+  return R.C.Temps <= word::NumTemps && R.C.VTemps <= word::NumTemps;
 }
 
 void FormSerializer::put(uint32_t W, const Exts &E) {
+  WordCounts &C = R.C;
+  switch (word::kindOf(W)) {
+  case word::KindReg:
+    ++C.Reg;
+    break;
+  case word::KindLoad:
+    ++C.Load;
+    break;
+  case word::KindStore:
+    ++C.Store;
+    break;
+  case word::KindOther:
+    ++(word::isControl(W) ? C.Control : C.Value);
+    break;
+  default:
+    ++C.V;
+    if (word::kindOf(W) == word::KindVReg && (W & 3) == word::VGroup)
+      ++C.VGroup;
+    break;
+  }
   R.Words.push_back(W);
   for (size_t I = 0; I < E.W.size(); ++I) {
+    switch (word::extKind(E.W[I])) {
+    case word::ExtIndex:
+      ++C.XIndex;
+      break;
+    case word::ExtLo12:
+      ++C.XLo12;
+      break;
+    case word::ExtOffset:
+      ++C.XOffset;
+      break;
+    case word::ExtLength:
+      ++C.XLength;
+      break;
+    case word::ExtLane:
+      ++C.XLane;
+      break;
+    case word::ExtAlign:
+      ++C.XAlign;
+      break;
+    }
     if (int(I) == E.Lo12)
       R.Fixups.push_back({unsigned(R.Words.size()), E.Lo12Offset});
     R.Words.push_back(E.W[I]);
@@ -762,7 +827,8 @@ void FormSerializer::put(uint32_t W, const Exts &E) {
 // can't be encoded. The base is SP or FP if the address has one, else a
 // send, else nothing (the address is its offset); every other term is an
 // index, scaled or extended.
-bool FormSerializer::address(Term A, unsigned &Base, int32_t &Off, Exts &E) {
+bool FormSerializer::address(Term A, unsigned &Base, int32_t &Off, Exts &E,
+                             MemWord *MW) {
   // A symbol's value code, or NoneCode.
   auto CodeOf = [](StringRef Name) -> unsigned {
     if (Name == "<SP>")
@@ -863,6 +929,14 @@ bool FormSerializer::address(Term A, unsigned &Base, int32_t &Off, Exts &E) {
     Off = int32_t(C);
   else
     offsetWords(C, E.W);
+  if (MW) {
+    MW->Offset = C;
+    MW->Base = Base == word::SPCode   ? 'P'
+               : Base == word::FPCode ? 'F'
+               : Base == word::NoneCode ? 'A'
+                                        : 'S';
+    MW->SendIndex = Base < hbng::MaxBlockSends ? Base : 0;
+  }
   return true;
 }
 
@@ -874,8 +948,12 @@ void FormSerializer::emitMem(word::Kind K, uint32_t R, bool Acc, const Span &M,
   unsigned Base, N = M.size();
   int32_t Off;
   Exts E;
-  if (!address(base(M), Base, Off, E))
+  MemWord MW;
+  MW.IsV = IsV;
+  MW.Size = N;
+  if (!address(base(M), Base, Off, E, &MW))
     return;
+  this->R.Mems.push_back(MW);
   unsigned Size = word::SizeLength;
   if (isPowerOf2_32(N) && Log2_32(N) <= (IsV ? word::MaxVLogSize
                                              : word::MaxLogSize))
@@ -889,8 +967,10 @@ void FormSerializer::emitMem(word::Kind K, uint32_t R, bool Acc, const Span &M,
 
 // An X register's field; 31 is SP's tag.
 uint32_t FormSerializer::xreg(unsigned N) {
-  if (N == 31)
+  if (N == 31) {
+    ++R.C.SPTag;
     return word::field(word::SPTagReg, true);
+  }
   return word::field(N, false);
 }
 
@@ -936,6 +1016,7 @@ void FormSerializer::emitStore(const Task &T) {
   uint32_t Src = T.SrcReg >= 0     ? xreg(unsigned(T.SrcReg))
                  : T.Provs.empty() ? ZeroField
                                    : provReg(T.Provs[0]);
+  R.C.StoreAcc += T.Acc;
   emitMem(word::KindStore, Src, T.Acc, T.Out);
 }
 
