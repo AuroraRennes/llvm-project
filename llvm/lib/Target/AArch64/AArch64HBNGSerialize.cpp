@@ -4,7 +4,8 @@
 //
 // A form reads every location at its entry; the words run in order. Each
 // written location becomes a task (an OR into an X register, a store),
-// ordered so that a location is read before a task overwrites it. A stored
+// ordered so that a location is read before a task overwrites it. A cycle
+// is broken by copying the location into a temporary first. A stored
 // value that no single register holds is computed into a temporary, or taken
 // from a destination that computes the same value. SP and FP updates come
 // last, since every address reads them at the form's entry.
@@ -20,6 +21,7 @@
 #include <algorithm>
 #include <array>
 #include <map>
+#include <set>
 #include <tuple>
 
 using namespace llvm;
@@ -68,6 +70,7 @@ struct Task {
   enum Kind : uint8_t {
     XDst,  // Xd <- Val
     Temp,  // T <- Val, for a store
+    Save,  // T <- a location read before it is overwritten (Val)
     Store, // M[Out] <- SrcReg, Z or a provider
   } K;
   Span Out;
@@ -126,6 +129,9 @@ private:
   bool order(std::vector<int> &Order);
   bool allocate(const std::vector<int> &Order);
   std::vector<Span> reads(const Task &T) const;
+  int save(const Span &S, std::map<Span, int> &Saved,
+           const std::vector<bool> &Done);
+  void replace(Task &T, const Span &S, int By);
 
   // Encoding.
   void put(uint32_t W, const Exts &E = {});
@@ -248,10 +254,57 @@ std::vector<Span> FormSerializer::reads(const Task &T) const {
   return R;
 }
 
+// A copy of S taken before it is overwritten: a register that already holds
+// it, else a temporary.
+int FormSerializer::save(const Span &S, std::map<Span, int> &Saved,
+                         const std::vector<bool> &Done) {
+  auto [It, New] = Saved.try_emplace(S, int(Tasks.size()));
+  if (!New)
+    return It->second;
+  Value Want;
+  if (S.S == Span::X)
+    Want.Regs = {S.Id};
+  else
+    Want.Mems = {S};
+  for (size_t P = 0; P < Done.size(); ++P)
+    if (Done[P] && (Tasks[P].K == Task::XDst || Tasks[P].K == Task::Temp ||
+                    Tasks[P].K == Task::Save) &&
+        Tasks[P].Provs.empty() && Tasks[P].Val == Want)
+      return It->second = int(P);
+  Task T;
+  T.K = Task::Save;
+  T.Val = Want;
+  Tasks.push_back(std::move(T));
+  return It->second;
+}
+
+// T reads S from task By instead of at the entry.
+void FormSerializer::replace(Task &T, const Span &S, int By) {
+  auto Drop = [&](auto &Vec, const auto &E) {
+    auto It = find(Vec, E);
+    if (It == Vec.end())
+      return false;
+    Vec.erase(It);
+    T.Provs.push_back(By);
+    return true;
+  };
+  if (S.S == Span::X && Drop(T.Val.Regs, S.Id))
+    return;
+  if (Drop(T.Val.Mems, S))
+    return;
+  if (S.S == Span::X && T.SrcReg == int(S.Id)) {
+    T.SrcReg = -1;
+    T.Provs = {By};
+    return;
+  }
+}
+
 // The tasks in an order where each reads its locations before they are
-// overwritten and after the tasks it reads from; false on a cycle.
+// overwritten and after the tasks it reads from; false if cycles keep coming.
 bool FormSerializer::order(std::vector<int> &Order) {
-  std::vector<bool> Done(Tasks.size(), false);
+  std::vector<bool> Done;
+  size_t Limit = 4 * Tasks.size() + 64;
+  std::map<Span, int> Saved;
   auto Waits = [&](size_t B) {
     for (int P : Tasks[B].Provs)
       if (!Done[P])
@@ -265,8 +318,11 @@ bool FormSerializer::order(std::vector<int> &Order) {
             return true;
     return false;
   };
-  auto DefinesTemp = [&](const Task &T) { return T.K == Task::Temp; };
+  auto DefinesTemp = [&](const Task &T) {
+    return T.K == Task::Temp || T.K == Task::Save;
+  };
   while (Order.size() < Tasks.size()) {
+    Done.resize(Tasks.size(), false);
     // One task at a time: first a task reading a temporary (to end it),
     // then any other, and a new temporary last.
     int Pick = -1, Best = 3;
@@ -283,10 +339,31 @@ bool FormSerializer::order(std::vector<int> &Order) {
         Pick = int(B);
       }
     }
-    if (Pick < 0)
+    if (Pick >= 0) {
+      Done[Pick] = true;
+      Order.push_back(Pick);
+      continue;
+    }
+    if (Tasks.size() > Limit)
       return false;
-    Done[Pick] = true;
-    Order.push_back(Pick);
+    // A cycle: the first task whose providers are done goes next, the
+    // locations it overwrites saved first for the tasks still reading them.
+    size_t B = 0;
+    while (B < Tasks.size() &&
+           (Done[B] || any_of(Tasks[B].Provs, [&](int P) { return !Done[P]; })))
+      ++B;
+    assert(B < Tasks.size() && "HBNG: no task to break a cycle with");
+    Span Out = Tasks[B].Out;
+    size_t N = Tasks.size();
+    for (size_t A = 0; A < N; ++A) {
+      if (A == B || Done[A])
+        continue;
+      for (const Span &S : reads(Tasks[A]))
+        if (mayOverlap(S, Out)) {
+          int By = save(S, Saved, Done);
+          replace(Tasks[A], S, By);
+        }
+    }
   }
   return true;
 }
@@ -306,7 +383,7 @@ bool FormSerializer::allocate(const std::vector<int> &Order) {
   std::vector<int> Busy;
   for (size_t At = 0; At < Order.size(); ++At) {
     int I = Order[At];
-    if (Tasks[I].K != Task::Temp)
+    if (Tasks[I].K != Task::Temp && Tasks[I].K != Task::Save)
       continue;
     int End = std::max(Last[I], int(At));
     auto Free = find_if(Busy, [&](int E) { return E < int(At); });
@@ -486,6 +563,7 @@ void FormSerializer::emit(int I) {
     emitOr(xreg(T.Out.Id), T);
     break;
   case Task::Temp:
+  case Task::Save:
     emitOr(word::field(unsigned(TempNo[I]), true), T);
     break;
   case Task::Store:

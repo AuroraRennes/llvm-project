@@ -1,0 +1,30 @@
+# Binary annotations: a register swap is a cycle in its form (X0 <- X1 and
+# X1 <- X0, X9 overwritten): X0 is copied into the temporary T0 first.
+# RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-block-forms -hbng-annot-format=binary -hbng-serialize-verify -start-before=hbng-send-stm %s -o - | FileCheck %s
+
+# CHECK-LABEL: HBNG_swap_annot:
+#   X9 <- Z | Z
+#   T0 <- X0 | Z
+#   X0 <- X1 | Z
+#   X1 <- T0 | Z
+# CHECK-NEXT:  .word 0x97df000
+# CHECK-NEXT:  .word 0x81f000
+# CHECK-NEXT:  .word 0x5f000
+# CHECK-NEXT:  .word 0x103f000
+
+--- |
+  target triple = "aarch64-unknown-linux-musl"
+  define void @swap() { ret void }
+...
+---
+name: swap
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $x0, $x1
+    $x9 = ORRXrs $xzr, $x0, 0
+    $x0 = ORRXrs $xzr, $x1, 0
+    $x1 = ORRXrs $xzr, $x9, 0
+    $x9 = MOVZXi 0, 0
+    RET undef $lr, implicit $x0, implicit $x1
+...
