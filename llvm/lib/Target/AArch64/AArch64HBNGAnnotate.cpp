@@ -5,6 +5,7 @@
 #include "AArch64InstrInfo.h"
 #include "AArch64MachineFunctionInfo.h"
 #include "AArch64Subtarget.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -1751,6 +1752,8 @@ bool AArch64HBNGAnnotate::runOnMachineFunction(MachineFunction &MF) {
         FI->BBAnnotationInfos.push_back(BBAnnotationInfo);
       };
 
+      // The labels this pass inserts; another ends a block for the send check.
+      SmallPtrSet<MachineInstr *, 4> OwnLabels;
       // A new block's symbols, for the label that starts it.
       auto NewBlock = [&] {
         std::string SplitBaseName =
@@ -1764,7 +1767,8 @@ bool AArch64HBNGAnnotate::runOnMachineFunction(MachineFunction &MF) {
         BBAnnotationInfo.SendIndices.clear();
       };
       auto Restart = [&](MachineBasicBlock::iterator Where) {
-        BuildMI(MBB, Where, DebugLoc(), TII->get(AArch64::HBNG_ATOM_LABEL));
+        OwnLabels.insert(
+            BuildMI(MBB, Where, DebugLoc(), TII->get(AArch64::HBNG_ATOM_LABEL)));
         NewBlock();
       };
       // A block holds at most MaxBlockSends sends: it ends before MI, or
@@ -1805,6 +1809,13 @@ bool AArch64HBNGAnnotate::runOnMachineFunction(MachineFunction &MF) {
 
       for (auto MIIt = MBB.begin(), End = MBB.end(); MIIt != End; ++MIIt) {
         MachineInstr &MI = *MIIt;
+        // A label the send check inserted ends a block with too many sends.
+        if (MI.getOpcode() == AArch64::HBNG_ATOM_LABEL &&
+            !OwnLabels.count(&MI)) {
+          Close();
+          NewBlock();
+          continue;
+        }
         unsigned int Opcode = MI.getOpcode();
         StringRef Mnemonic = TII->getName(Opcode);
         LLVM_DEBUG(dbgs() << "instr: " << Mnemonic << "\n");

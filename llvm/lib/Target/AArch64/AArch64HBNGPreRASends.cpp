@@ -61,6 +61,7 @@
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/PseudoSourceValue.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/HBNGFormat.h"
 #include "llvm/Support/raw_ostream.h"
 
 using namespace llvm;
@@ -116,6 +117,7 @@ STATISTIC(NumFinalSendPairs, "Send pairs (stp) emitted");
 STATISTIC(NumSendsHoisted, "Sends moved up to pair with the previous send");
 STATISTIC(NumFinalSentRegs, "Registers sent in the final code");
 STATISTIC(NumFinalPages, "Channel page adrps in the final code");
+STATISTIC(NumSendSplits, "Blocks ended before the sends that overflow them");
 
 namespace {
 
@@ -127,14 +129,16 @@ bool isChannelPage(const MachineInstr &MI) {
 }
 
 // The annotation pass ends a block (for the trace) after a branch, return or
-// call that is not the block's last instruction, after an isb, and after an
-// svc or isb in inline asm: no value pairs with a send across it.
+// call that is not the block's last instruction, after an isb, after an svc
+// or isb in inline asm, and at a block label the send check inserts: no value
+// pairs with a send across it.
 bool endsAnnotationBlock(const MachineInstr &MI) {
   if (MI.isInlineAsm()) {
     StringRef Asm = MI.getOperand(0).getSymbolName();
     return Asm.contains("svc") || Asm.contains("isb");
   }
   return MI.isBranch() || MI.isReturn() || MI.isCall() ||
+         MI.getOpcode() == AArch64::HBNG_ATOM_LABEL ||
          MI.getOpcode() == AArch64::ISB;
 }
 
@@ -376,6 +380,8 @@ class AArch64HBNGCheckSends : public MachineFunctionPass {
                       const MachineInstr &MI, ArrayRef<Register> Regs,
                       Cause C);
   void formPairs(MachineBasicBlock &MBB);
+  void checkBlock(MachineBasicBlock &MBB);
+  MachineInstr *overfull(MachineBasicBlock &MBB) const;
 
 public:
   static char ID;
@@ -743,6 +749,102 @@ void AArch64HBNGCheckSends::formPairs(MachineBasicBlock &MBB) {
   }
 }
 
+// Pairs every value of MBB's annotations with a send (see
+// runOnMachineFunction), removes the sends nothing pairs with and forms the
+// pairs.
+void AArch64HBNGCheckSends::checkBlock(MachineBasicBlock &MBB) {
+  Avail.clear();
+  Used.clear();
+  Inserted.clear();
+  Window.clear();
+  KnownPage = Register();
+  // What a fallback inserts after MI may or may not be visited: it is
+  // skipped, insertFallback notes it.
+  for (MachineInstr &MI : make_early_inc_range(MBB)) {
+    if (Inserted.count(&MI))
+      continue;
+    // The pass runs before the bundles are unpacked.
+    assert(!bundleHasHBNGAccess(MI) && "HBNG: load or store inside a bundle");
+
+    if (isHBNGSendPseudo(MI)) {
+      noteSend(MI);
+      continue;
+    }
+
+    if (std::optional<HBNGMemAccess> A = getHBNGMemAccess(MI)) {
+      SmallVector<Register, 4> Regs = addressSends(MI, *A);
+      // Status >= 0 describes a store-exclusive: it sends after itself.
+      if (A->Status >= 0)
+        checkAfter(MI, Regs, noSendCause(MI, *A));
+      else
+        checkBefore(MI, Regs, noSendCause(MI, *A));
+    }
+
+    // SP written from a register: the annotation refers to its value.
+    if (std::optional<HBNGSPWrite> W = getHBNGSPWrite(MI, TRI))
+      checkBefore(MI, W->Sends, Cause::SPWrite);
+
+    noteWrites(MI);
+
+    // FP written with a value the annotations cannot compute (a reload):
+    // the new value only exists after MI, so it is always a fallback, right
+    // after MI and the sends that pair with MI. Its group pairs <X29> with
+    // itself.
+    if (isHBNGFPSentAfter(MI, TRI)) {
+      assert(!MI.isTerminator() && "HBNG: FP written by a terminator");
+      Register FP = AArch64::FP;
+      insertFallback(MBB, afterOwnSends(MI), MI, FP, Cause::FPWrite);
+    }
+
+    if (isChannelPage(MI))
+      KnownPage = MI.getOperand(0).getReg();
+
+    if (endsAnnotationBlock(MI)) {
+      Avail.clear();
+      Window.clear();
+    }
+  }
+
+  // The sends nothing pairs with: their access is gone, or uses other
+  // registers.
+  for (MachineInstr &MI : make_early_inc_range(MBB))
+    if (isHBNGSendPseudo(MI) && !Used.count(&MI)) {
+      MI.eraseFromParent();
+      ++NumSendsRemoved;
+    }
+
+  formPairs(MBB);
+}
+
+// Where an annotation block of MBB with more than MaxBlockSends sends ends:
+// before the run of sends that overflows it (and a store-exclusive they
+// follow), so that an access keeps its sends. Null when none overflows.
+MachineInstr *AArch64HBNGCheckSends::overfull(MachineBasicBlock &MBB) const {
+  unsigned Count = 0;
+  MachineInstr *Start = nullptr; // the annotation block's first instruction
+  for (MachineInstr &MI : MBB) {
+    if (!Start)
+      Start = &MI;
+    if (isHBNGSendPseudo(MI)) {
+      Count += getHBNGSendPseudoRegs(MI).size();
+      if (Count > hbng::MaxBlockSends) {
+        MachineBasicBlock::iterator I = MI.getIterator();
+        while (&*I != Start && (isHBNGSendPseudo(*std::prev(I)) ||
+                                std::prev(I)->isDebugInstr()))
+          --I;
+        if (&*I != Start && isExclusiveAccess(std::prev(I)->getOpcode()))
+          --I;
+        return &*I != Start ? &*I : &MI;
+      }
+    }
+    if (endsAnnotationBlock(MI)) {
+      Count = 0;
+      Start = nullptr;
+    }
+  }
+  return nullptr;
+}
+
 // Every value an annotation refers to (<Xn>, an address register, a source
 // of SP, a new value of FP) must pair with a send: the nearest preceding send
 // of Xn in the block (the annotation pass's: a machine block, also ended
@@ -763,67 +865,23 @@ bool AArch64HBNGCheckSends::runOnMachineFunction(MachineFunction &MF) {
                           MF.getName() + "'");
 
   for (MachineBasicBlock &MBB : MF) {
-    Avail.clear();
-    Used.clear();
-    Inserted.clear();
-    Window.clear();
-    KnownPage = Register();
-    // What a fallback inserts after MI may or may not be visited: it is
-    // skipped, insertFallback notes it.
-    for (MachineInstr &MI : make_early_inc_range(MBB)) {
-      if (Inserted.count(&MI))
-        continue;
-      // The pass runs before the bundles are unpacked.
-      assert(!bundleHasHBNGAccess(MI) && "HBNG: load or store inside a bundle");
-
-      if (isHBNGSendPseudo(MI)) {
-        noteSend(MI);
-        continue;
-      }
-
-      if (std::optional<HBNGMemAccess> A = getHBNGMemAccess(MI)) {
-        SmallVector<Register, 4> Regs = addressSends(MI, *A);
-        // Status >= 0 describes a store-exclusive: it sends after itself.
-        if (A->Status >= 0)
-          checkAfter(MI, Regs, noSendCause(MI, *A));
-        else
-          checkBefore(MI, Regs, noSendCause(MI, *A));
-      }
-
-      // SP written from a register: the annotation refers to its value.
-      if (std::optional<HBNGSPWrite> W = getHBNGSPWrite(MI, TRI))
-        checkBefore(MI, W->Sends, Cause::SPWrite);
-
-      noteWrites(MI);
-
-      // FP written with a value the annotations cannot compute (a reload):
-      // the new value only exists after MI, so it is always a fallback, right
-      // after MI and the sends that pair with MI. Its group pairs <X29> with
-      // itself.
-      if (isHBNGFPSentAfter(MI, TRI)) {
-        assert(!MI.isTerminator() && "HBNG: FP written by a terminator");
-        Register FP = AArch64::FP;
-        insertFallback(MBB, afterOwnSends(MI), MI, FP, Cause::FPWrite);
-      }
-
-      if (isChannelPage(MI))
-        KnownPage = MI.getOperand(0).getReg();
-
-      if (endsAnnotationBlock(MI)) {
-        Avail.clear();
-        Window.clear();
-      }
+    // A block with more sends than the block table allows is ended before
+    // the sends that overflow it, and checked again: the new block gets its
+    // own sends.
+    for (unsigned Round = 0;; ++Round) {
+      checkBlock(MBB);
+      MachineInstr *Split = overfull(MBB);
+      if (!Split)
+        break;
+      if (Round == 64)
+        reportFatalInternalError("HBNG: can't split the sends of a block of '" +
+                                 MF.getName() + "'");
+      LLVM_DEBUG(dbgs() << "HBNG: block of " << MF.getName()
+                        << " split before " << *Split);
+      BuildMI(MBB, Split->getIterator(), DebugLoc(),
+              TII->get(AArch64::HBNG_ATOM_LABEL));
+      ++NumSendSplits;
     }
-
-    // The sends nothing pairs with: their access is gone, or uses other
-    // registers.
-    for (MachineInstr &MI : make_early_inc_range(MBB))
-      if (isHBNGSendPseudo(MI) && !Used.count(&MI)) {
-        MI.eraseFromParent();
-        ++NumSendsRemoved;
-      }
-
-    formPairs(MBB);
 
     for (MachineInstr &MI : MBB) {
       if (isHBNGSendPseudo(MI)) {
