@@ -64,6 +64,9 @@ struct Value {
   bool operator==(const Value &O) const {
     return Regs == O.Regs && Mems == O.Mems;
   }
+  bool operator<(const Value &O) const {
+    return std::tie(Regs, Mems) < std::tie(O.Regs, O.Mems);
+  }
 };
 
 struct Task {
@@ -125,6 +128,7 @@ private:
   using ByteList = std::vector<std::pair<Loc, const Dep *>>;
   Value valueOf(const LocSet &Srcs);
   void memoryWrites(const std::map<Loc, Dep> &Deps);
+  void reuse();
   int provider(const Value &V);
   bool order(std::vector<int> &Order);
   bool allocate(const std::vector<int> &Order);
@@ -240,6 +244,62 @@ int FormSerializer::provider(const Value &V) {
   T.Val = V;
   Tasks.push_back(std::move(T));
   return int(Tasks.size() - 1);
+}
+
+// Greedy reuse: tasks computing the same value copy one of them, preferably
+// one whose register no task reads at the entry (it can be written at any
+// time); a memory range loaded alone is read from that register instead of
+// loaded again.
+void FormSerializer::reuse() {
+  std::set<unsigned> Read;
+  for (const Task &T : Tasks) {
+    Read.insert(T.Val.Regs.begin(), T.Val.Regs.end());
+    if (T.SrcReg >= 0)
+      Read.insert(unsigned(T.SrcReg));
+  }
+  auto IsX = [&](const Task &T) {
+    return (T.K == Task::XDst || T.K == Task::Temp) && T.Provs.empty();
+  };
+  auto Free = [&](int I) {
+    return Tasks[I].K == Task::XDst && !Read.count(Tasks[I].Out.Id);
+  };
+  std::map<Value, int> ByValue;
+  for (size_t I = 0; I < Tasks.size(); ++I) {
+    if (!IsX(Tasks[I]) || Tasks[I].Val.empty())
+      continue;
+    auto [It, New] = ByValue.try_emplace(Tasks[I].Val, int(I));
+    if (!New && !Free(It->second) && Free(int(I)))
+      It->second = int(I);
+  }
+  std::map<Span, int> ByRange;
+  for (const auto &[V, I] : ByValue)
+    if (V.Regs.empty() && V.Mems.size() == 1)
+      ByRange[V.Mems[0]] = I;
+  for (size_t I = 0; I < Tasks.size(); ++I) {
+    Task &T = Tasks[I];
+    if (!IsX(T) || T.Val.empty())
+      continue;
+    int P = ByValue[T.Val];
+    if (P != int(I)) {
+      T.Val = Value();
+      T.Provs = {P};
+      continue;
+    }
+    Value Own = T.Val;
+    if (Own.Mems.size() + Own.Regs.size() < 2)
+      continue;
+    for (const Span &M : Own.Mems) {
+      auto It = ByRange.find(M);
+      if (It == ByRange.end())
+        continue;
+      const Task &Q = Tasks[It->second];
+      // Not when this task also reads the provider's register at the entry.
+      if (Q.K == Task::XDst && is_contained(T.Val.Regs, unsigned(Q.Out.Id)))
+        continue;
+      T.Val.Mems.erase(find(T.Val.Mems, M));
+      T.Provs.push_back(It->second);
+    }
+  }
 }
 
 // What T reads at the form's entry.
@@ -654,6 +714,7 @@ Serialized FormSerializer::run(const Transfer &T) {
     Tasks[I].Val = Value();
     Tasks[I].Provs = {P};
   }
+  reuse();
   std::vector<int> Order;
   if (!order(Order)) {
     unencodable("order", T);
