@@ -4,7 +4,9 @@
 //
 // A form reads every location at its entry; the words run in order. Each
 // written location becomes a task (an OR into an X register, a store),
-// ordered so that a location is read before a task overwrites it.
+// ordered so that a location is read before a task overwrites it. A stored
+// value that no single register holds is computed into a temporary, or taken
+// from a destination that computes the same value.
 //
 //===----------------------------------------------------------------------===//
 
@@ -56,17 +58,24 @@ struct Value {
   std::vector<unsigned> Regs;
   std::vector<Span> Mems;
   bool empty() const { return Regs.empty() && Mems.empty(); }
+  bool operator==(const Value &O) const {
+    return Regs == O.Regs && Mems == O.Mems;
+  }
 };
 
 struct Task {
   enum Kind : uint8_t {
     XDst,  // Xd <- Val
-    Store, // M[Out] <- SrcReg or Z
+    Temp,  // T <- Val, for a store
+    Store, // M[Out] <- SrcReg, Z or a provider
   } K;
   Span Out;
+  bool HasOut = false;
   Value Val;
-  int SrcReg = -1;  // a Store's register; -1: Z
+  int SrcReg = -1;  // a Store's register; -1: Z, or Provs[0]
   bool Acc = false; // a Store ORing into the bytes' own tags
+  // The tasks whose result this one reads.
+  std::vector<int> Provs;
 };
 
 // The bytes of memory sum Id at [Lo, Hi) as a term.
@@ -83,6 +92,8 @@ class FormSerializer {
   const TermPool &Pool;
   Serialized R;
   std::vector<Task> Tasks;
+  // Each temporary-defining task's number.
+  std::vector<int> TempNo;
 
 public:
   explicit FormSerializer(const TermPool &Pool) : Pool(Pool) {}
@@ -100,7 +111,9 @@ private:
   using ByteList = std::vector<std::pair<Loc, const Dep *>>;
   Value valueOf(const LocSet &Srcs);
   void memoryWrites(const std::map<Loc, Dep> &Deps);
+  int provider(const Value &V);
   bool order(std::vector<int> &Order);
+  bool allocate(const std::vector<int> &Order);
   std::vector<Span> reads(const Task &T) const;
 
   // Encoding.
@@ -108,6 +121,7 @@ private:
   bool address(Term A, unsigned &Base, int32_t &Off, Exts &E);
   void emitMem(word::Kind K, uint32_t R, bool Acc, const Span &M);
   uint32_t xreg(unsigned N);
+  uint32_t provReg(int P);
   void emitOr(uint32_t D, const Task &T);
   void emitStore(const Task &T);
   void emit(int I);
@@ -156,6 +170,7 @@ void FormSerializer::memoryWrites(const std::map<Loc, Dep> &Deps) {
     };
     int64_t C = int64_t(L.Addr.Const);
     Task T;
+    T.HasOut = true;
     size_t End;
     // The same sources for every byte of the run, or each byte its own tag
     // ORed with the same sources (an atomic OR: a store with accumulate).
@@ -189,11 +204,24 @@ void FormSerializer::memoryWrites(const std::map<Loc, Dep> &Deps) {
     else if (V.Regs.size() == 1 && V.Mems.empty())
       T.SrcReg = int(V.Regs[0]);
     else
-      T.Val = std::move(V); // not encoded yet
+      T.Val = std::move(V); // computed into a register below
     T.Out = {Span::M, L.Addr.Sum, C, C + int64_t(End - I)};
     Tasks.push_back(std::move(T));
     I = End;
   }
+}
+
+// An X-style task computing V, made if no earlier one does.
+int FormSerializer::provider(const Value &V) {
+  for (size_t I = 0; I < Tasks.size(); ++I)
+    if ((Tasks[I].K == Task::XDst || Tasks[I].K == Task::Temp) &&
+        Tasks[I].Provs.empty() && Tasks[I].Val == V)
+      return int(I);
+  Task T;
+  T.K = Task::Temp;
+  T.Val = V;
+  Tasks.push_back(std::move(T));
+  return int(Tasks.size() - 1);
 }
 
 // What T reads at the form's entry.
@@ -209,10 +237,15 @@ std::vector<Span> FormSerializer::reads(const Task &T) const {
 }
 
 // The tasks in an order where each reads its locations before they are
-// overwritten; false on a cycle.
+// overwritten and after the tasks it reads from; false on a cycle.
 bool FormSerializer::order(std::vector<int> &Order) {
   std::vector<bool> Done(Tasks.size(), false);
   auto Waits = [&](size_t B) {
+    for (int P : Tasks[B].Provs)
+      if (!Done[P])
+        return true;
+    if (!Tasks[B].HasOut)
+      return false;
     for (size_t A = 0; A < Tasks.size(); ++A)
       if (A != B && !Done[A])
         for (const Span &S : reads(Tasks[A]))
@@ -220,17 +253,58 @@ bool FormSerializer::order(std::vector<int> &Order) {
             return true;
     return false;
   };
+  auto DefinesTemp = [&](const Task &T) { return T.K == Task::Temp; };
   while (Order.size() < Tasks.size()) {
-    int Pick = -1;
-    for (size_t B = 0; B < Tasks.size() && Pick < 0; ++B)
-      if (!Done[B] && !Waits(B))
+    // One task at a time: first a task reading a temporary (to end it),
+    // then any other, and a new temporary last.
+    int Pick = -1, Best = 3;
+    for (size_t B = 0; B < Tasks.size() && Best; ++B) {
+      if (Done[B] || Waits(B))
+        continue;
+      int Rank = DefinesTemp(Tasks[B]) ? 2
+                 : any_of(Tasks[B].Provs,
+                          [&](int P) { return DefinesTemp(Tasks[P]); })
+                     ? 0
+                     : 1;
+      if (Rank < Best) {
+        Best = Rank;
         Pick = int(B);
+      }
+    }
     if (Pick < 0)
       return false;
     Done[Pick] = true;
     Order.push_back(Pick);
   }
   return true;
+}
+
+// Numbers the temporaries, each free again after its last reader; false if
+// more than NumTemps are live at once.
+bool FormSerializer::allocate(const std::vector<int> &Order) {
+  std::vector<unsigned> Pos(Tasks.size());
+  for (size_t I = 0; I < Order.size(); ++I)
+    Pos[Order[I]] = I;
+  std::vector<int> Last(Tasks.size(), -1);
+  for (size_t I = 0; I < Tasks.size(); ++I)
+    for (int P : Tasks[I].Provs)
+      Last[P] = std::max(Last[P], int(Pos[I]));
+  TempNo.assign(Tasks.size(), -1);
+  // For each number, the last position it is live at.
+  std::vector<int> Busy;
+  for (size_t At = 0; At < Order.size(); ++At) {
+    int I = Order[At];
+    if (Tasks[I].K != Task::Temp)
+      continue;
+    int End = std::max(Last[I], int(At));
+    auto Free = find_if(Busy, [&](int E) { return E < int(At); });
+    TempNo[I] = int(Free - Busy.begin());
+    if (Free == Busy.end())
+      Busy.push_back(End);
+    else
+      *Free = End;
+  }
+  return Busy.size() <= word::NumTemps;
 }
 
 void FormSerializer::put(uint32_t W, const Exts &E) {
@@ -299,12 +373,21 @@ uint32_t FormSerializer::xreg(unsigned N) {
   return word::field(N, false);
 }
 
+// The register holding task P's result: its destination or its temporary.
+uint32_t FormSerializer::provReg(int P) {
+  if (Tasks[P].K == Task::XDst)
+    return xreg(Tasks[P].Out.Id);
+  return word::field(unsigned(TempNo[P]), true);
+}
+
 // D <- T's value: register words two sources at a time (D itself first when
 // it is one, read at the entry), then loads ORed in.
 void FormSerializer::emitOr(uint32_t D, const Task &T) {
   SmallVector<uint32_t, 4> Xs;
   for (unsigned N : T.Val.Regs)
     Xs.push_back(xreg(N));
+  for (int P : T.Provs)
+    Xs.push_back(provReg(P));
   auto Own = find(Xs, D);
   if (Own != Xs.end())
     std::rotate(Xs.begin(), Own, Own + 1);
@@ -324,7 +407,9 @@ void FormSerializer::emitOr(uint32_t D, const Task &T) {
 }
 
 void FormSerializer::emitStore(const Task &T) {
-  uint32_t Src = T.SrcReg >= 0 ? xreg(unsigned(T.SrcReg)) : ZeroField;
+  uint32_t Src = T.SrcReg >= 0     ? xreg(unsigned(T.SrcReg))
+                 : T.Provs.empty() ? ZeroField
+                                   : provReg(T.Provs[0]);
   emitMem(word::KindStore, Src, T.Acc, T.Out);
 }
 
@@ -333,6 +418,9 @@ void FormSerializer::emit(int I) {
   switch (T.K) {
   case Task::XDst:
     emitOr(xreg(T.Out.Id), T);
+    break;
+  case Task::Temp:
+    emitOr(word::field(unsigned(TempNo[I]), true), T);
     break;
   case Task::Store:
     emitStore(T);
@@ -359,19 +447,29 @@ Serialized FormSerializer::run(const Transfer &T) {
     if (L.K == Loc::Reg) {
       Task X;
       X.K = Task::XDst;
+      X.HasOut = true;
       X.Out = Span::x(L.N);
       X.Val = valueOf(D.Srcs);
       Tasks.push_back(std::move(X));
     }
   memoryWrites(T.Deps);
-  for (const Task &K : Tasks)
-    if (K.K == Task::Store && !K.Val.empty()) {
-      unencodable("unsupported", T);
-      return std::move(R);
-    }
+  // Values that need a register: a destination's or a temporary.
+  for (size_t I = 0; I < Tasks.size(); ++I) {
+    const Task &K = Tasks[I];
+    if (K.K != Task::Store || K.Val.empty())
+      continue;
+    Value V = K.Val;
+    int P = provider(V);
+    Tasks[I].Val = Value();
+    Tasks[I].Provs = {P};
+  }
   std::vector<int> Order;
   if (!order(Order)) {
     unencodable("order", T);
+    return std::move(R);
+  }
+  if (!allocate(Order)) {
+    unencodable("temps", T);
     return std::move(R);
   }
   for (int I : Order)
@@ -390,6 +488,7 @@ class Runner {
   TermPool &Pool;
   ArrayRef<uint32_t> Words;
   std::array<LocSet, 32> X; // 31: SP's tag
+  std::array<LocSet, word::NumTemps> T;
   std::map<Loc, LocSet> Mem;
   std::string Err;
   LocSet Empty;
@@ -427,6 +526,8 @@ private:
 LocSet *Runner::xf(uint32_t F, bool Write) {
   unsigned N = F >> 1;
   if (F & 1) {
+    if (N < word::NumTemps)
+      return &T[N];
     if (N == word::SPTagReg)
       return &X[31];
   } else if (N < 31) {
