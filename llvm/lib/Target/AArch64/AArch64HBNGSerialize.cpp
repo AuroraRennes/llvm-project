@@ -1130,6 +1130,27 @@ Serialized FormSerializer::run(const Transfer &T) {
     unencodable("order", T);
     return std::move(R);
   }
+  LLVM_DEBUG({
+    static const char *Names[] = {"xdst",   "temp",   "save",   "vsave",
+                                  "store",  "vload",  "vstore", "vmove",
+                                  "vclear", "vfill",  "vcopy",  "vgroup"};
+    dbgs() << "form:\n" << printTransfer(Pool, T);
+    for (int I : Order) {
+      const Task &K = Tasks[I];
+      dbgs() << "  " << I << " " << Names[K.K];
+      if (K.HasOut)
+        dbgs() << " out " << int(K.Out.S) << ":" << K.Out.Id << "[" << K.Out.Lo
+               << "," << K.Out.Hi << ")";
+      for (const auto &[Sp, Exact] : reads(K))
+        dbgs() << " in " << int(Sp.S) << ":" << Sp.Id << "[" << Sp.Lo << ","
+               << Sp.Hi << ")";
+      for (int P : K.Provs)
+        dbgs() << " from " << P;
+      if (K.SrcReg >= 0)
+        dbgs() << " reg " << K.SrcReg;
+      dbgs() << "\n";
+    }
+  });
   if (!allocate(Order)) {
     unencodable("temps", T);
     return std::move(R);
