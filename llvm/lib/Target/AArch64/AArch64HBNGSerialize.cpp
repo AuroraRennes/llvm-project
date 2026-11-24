@@ -6,7 +6,8 @@
 // written location becomes a task (an OR into an X register, a store),
 // ordered so that a location is read before a task overwrites it. A stored
 // value that no single register holds is computed into a temporary, or taken
-// from a destination that computes the same value.
+// from a destination that computes the same value. SP and FP updates come
+// last, since every address reads them at the form's entry.
 //
 //===----------------------------------------------------------------------===//
 
@@ -125,6 +126,7 @@ private:
   void emitOr(uint32_t D, const Task &T);
   void emitStore(const Task &T);
   void emit(int I);
+  void values(const Transfer &T);
 };
 
 // Memory bytes grouped into ranges of consecutive constants at one sum.
@@ -313,10 +315,15 @@ void FormSerializer::put(uint32_t W, const Exts &E) {
 }
 
 // The base and offset field of address A; false if they can't be encoded.
-// The base is a send, else nothing (the address is its offset).
+// The base is SP or FP if the address has one, else a send, else nothing
+// (the address is its offset).
 bool FormSerializer::address(Term A, unsigned &Base, int32_t &Off, Exts &E) {
   // A symbol's value code, or NoneCode.
   auto CodeOf = [](StringRef Name) -> unsigned {
+    if (Name == "<SP>")
+      return word::SPCode;
+    if (Name == "<FP>")
+      return word::FPCode;
     unsigned I;
     if (Name.consume_front("S") && !Name.getAsInteger(10, I) &&
         I < hbng::MaxBlockSends)
@@ -345,7 +352,12 @@ bool FormSerializer::address(Term A, unsigned &Base, int32_t &Off, Exts &E) {
     unencodable("address(" + Why + ")", Part);
     return false;
   }
-  Base = Plain.empty() ? unsigned(word::NoneCode) : Plain[0];
+  Base = word::NoneCode;
+  auto It = find_if(Plain, [](unsigned Code) { return Code >= word::HeldCode; });
+  if (It == Plain.end())
+    It = Plain.begin();
+  if (It != Plain.end())
+    Base = *It;
   Off = int32_t(C);
   return true;
 }
@@ -428,13 +440,49 @@ void FormSerializer::emit(int I) {
   }
 }
 
+// SP and FP updates, last, each an address term. One that reads the other's
+// entry value goes first.
+void FormSerializer::values(const Transfer &T) {
+  auto Reads = [&](const Term &V, StringRef Name) {
+    return any_of(Pool.parts(V),
+                  [&](const TermPart &P) { return P.Name == Name; });
+  };
+  bool SPReadsFP = T.SP && T.FP && Reads(*T.SP, "<FP>");
+  bool FPReadsSP = T.SP && T.FP && Reads(*T.FP, "<SP>");
+  if (SPReadsFP && FPReadsSP) {
+    Transfer Part;
+    Part.SP = T.SP;
+    Part.FP = T.FP;
+    unencodable("sp-fp-cycle", Part);
+    return;
+  }
+  SmallVector<std::pair<word::ValueDst, Term>, 2> Updates;
+  if (T.SP)
+    Updates.push_back({word::DstSP, *T.SP});
+  if (T.FP)
+    Updates.insert(FPReadsSP ? Updates.begin() : Updates.end(),
+                   {word::DstFP, *T.FP});
+  for (const auto &[Dst, V] : Updates) {
+    unsigned Base;
+    int32_t Off;
+    Exts E;
+    if (!address(V, Base, Off, E)) {
+      Transfer Part;
+      (Dst == word::DstSP ? Part.SP : Part.FP) = V;
+      unencodable("value", Part);
+      continue;
+    }
+    put(word::value(Dst, Base, Off), E);
+  }
+}
+
 Serialized FormSerializer::run(const Transfer &T) {
   if (T.isOpaque()) {
     put(word::control(T.Opaque == Transfer::Svc ? word::OpSvc
                                                 : word::OpAlarm));
     return std::move(R);
   }
-  bool Supported = !T.SP && !T.FP;
+  bool Supported = true;
   for (const auto &[L, D] : T.Deps)
     Supported &= L.K != Loc::VByte && none_of(D.Srcs, [](const Loc &S) {
                    return S.K == Loc::VByte;
@@ -474,6 +522,7 @@ Serialized FormSerializer::run(const Transfer &T) {
   }
   for (int I : Order)
     emit(I);
+  values(T);
   if (!R.ok())
     R.Words.clear();
   return std::move(R);
@@ -490,11 +539,13 @@ class Runner {
   std::array<LocSet, 32> X; // 31: SP's tag
   std::array<LocSet, word::NumTemps> T;
   std::map<Loc, LocSet> Mem;
+  Term SP, FP;
   std::string Err;
   LocSet Empty;
 
 public:
-  Runner(TermPool &Pool, const Serialized &S) : Pool(Pool), Words(S.Words) {
+  Runner(TermPool &Pool, const Serialized &S)
+      : Pool(Pool), Words(S.Words), SP(Pool.sp()), FP(Pool.fp()) {
     for (unsigned N = 0; N < 32; ++N)
       X[N] = {Loc::x(N)};
   }
@@ -568,12 +619,16 @@ bool Runner::exts(size_t &I, unsigned Allowed, Ext &E) {
 bool Runner::code(unsigned C, Term &A) {
   if (C < hbng::MaxBlockSends)
     A = Pool.send(C);
+  else if (C == word::SPCode)
+    A = SP;
+  else if (C == word::FPCode)
+    A = FP;
   else
     return fail("value code " + Twine(C));
   return true;
 }
 
-// The address of a memory word: base and offset.
+// The address of a memory or value word: base and offset.
 bool Runner::address(uint32_t W, const Ext &E, Term &A) {
   unsigned Base = word::memBase(W);
   A = TermPool::constant(0);
@@ -653,10 +708,19 @@ bool Runner::step(size_t &I) {
   case word::KindLoad:
   case word::KindStore:
     return exts(I, 1u << word::ExtLength, E) && memory(W, E);
-  case word::KindOther:
+  case word::KindOther: {
     if (word::isControl(W))
       return fail("a control word among a form's words");
-    [[fallthrough]];
+    if (!exts(I, 0, E))
+      return false;
+    if (W & (0x1f << 22 | 7 << 13))
+      return fail("bad value word");
+    Term Val;
+    if (!address(W, E, Val))
+      return false;
+    (W >> 27 & 1 ? FP : SP) = Val;
+    return true;
+  }
   default:
     return fail("a word of kind " + Twine(word::kindOf(W)));
   }
@@ -704,6 +768,12 @@ std::string Runner::compare(const Transfer &Form) {
       Check(L, memAt(L.Addr));
   for (const auto &[L, S] : Mem)
     Check(L, S);
+  Term WantSP = Form.SP ? *Form.SP : Pool.sp();
+  Term WantFP = Form.FP ? *Form.FP : Pool.fp();
+  if (SP != WantSP && Err.empty())
+    Err = "SP: got " + Pool.str(SP) + ", want " + Pool.str(WantSP);
+  if (FP != WantFP && Err.empty())
+    Err = "FP: got " + Pool.str(FP) + ", want " + Pool.str(WantFP);
   return Err;
 }
 
