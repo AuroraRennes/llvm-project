@@ -5,7 +5,8 @@
 # RUN: echo 'SECTIONS { . = 0x10000; .text : { *(.text) } . = 0x20000; \
 # RUN:   .hbngannot : { *(.hbngannot) } .hbngbbt : { *(.hbngbbt) } }' > %t.lds
 
-## A good table, written out of order.
+## A good table, written out of order, with text annotations (no .hbngfmt:
+## text, and a word count of 0).
 # RUN: llvm-mc -filetype=obj -triple=aarch64 %s -o %t.o
 # RUN: ld.lld -T %t.lds %t.o -o %t
 # RUN: llvm-hbng-postlink %t -o %t.out
@@ -21,18 +22,20 @@
 # CHECK:      Hex dump of section '.hbngbbt':
 ## f: 2 instructions, no waypoint, then two nops before the loop; loop: 3
 ## instructions ending in b.lt; call: bl g, with one send at 0; noreturn: bl
-## stop, then udf; g: ret; stop: b stop.
-# CHECK-NEXT: 0x00020008 0c000100 00000200 02000000 1c000100
-# CHECK-NEXT: 0x00020018 00000200 03800000 28000100 00000200
-# CHECK-NEXT: 0x00020028 01800100 00000000 2c000100 00000200
-# CHECK-NEXT: 0x00020038 01800000 34000100 00000200 01800000
-# CHECK-NEXT: 0x00020048 38000100 00000200 01800000
+## stop, then udf; g: ret; stop: b stop. No words.
+# CHECK-NEXT: 0x00020008 0c000100 00000200 02000000 00000000
+# CHECK-NEXT: 0x00020018 1c000100 00000200 03800000 00000000
+# CHECK-NEXT: 0x00020028 28000100 00000200 01800100 00000000
+# CHECK-NEXT: 0x00020038 2c000100 00000200 01800000 00000000
+# CHECK-NEXT: 0x00020048 34000100 00000200 01800000 00000000
+# CHECK-NEXT: 0x00020058 38000100 00000200 01800000 00000000
 # CHECK:      Hex dump of section '.hbngidx':
-# CHECK-NEXT: 0x00000000 0c000100 00000000 1c000100 0c000000
-# CHECK-NEXT: 0x00000010 28000100 18000000 2c000100 28000000
-# CHECK-NEXT: 0x00000020 34000100 34000000 38000100 40000000
+# CHECK-NEXT: 0x00000000 0c000100 00000000 1c000100 10000000
+# CHECK-NEXT: 0x00000010 28000100 20000000 2c000100 30000000
+# CHECK-NEXT: 0x00000020 34000100 40000000 38000100 50000000
+## Version 2, text annotations.
 # CHECK:      Hex dump of section '.hbnginfo':
-# CHECK-NEXT: 0x00000000 0100
+# CHECK-NEXT: 0x00000000 02000000
 
 # TWICE: error: {{.*}}: already has .hbngidx
 # OBJ:   error: {{.*}}: not a linked executable
@@ -88,6 +91,7 @@
   .endif
   .endr
   .hword .Lnsends
+  .hword 0
   .irp s, \sends
   .ifnb \s
   .hword \s

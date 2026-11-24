@@ -365,6 +365,7 @@ private:
   void emitHBNGAnnotationSection(Module &M);
   void emitHBNGBasicBlockTableSection();
   void emitHBNGSkipSection();
+  void emitHBNGFormSections();
   void emitFunctionBodyStart() override;
   void emitBasicBlockStart(const MachineBasicBlock &MBB) override;
 
@@ -1151,6 +1152,7 @@ void AArch64AsmPrinter::emitEndOfAsmFile(Module &M) {
   emitHBNGAnnotationSection(M);
   // HBNG: Emit the basic block table section
   emitHBNGBasicBlockTableSection();
+  emitHBNGFormSections();
   emitHBNGSkipSection();
 }
 
@@ -1201,9 +1203,9 @@ void AArch64AsmPrinter::emitHBNGBasicBlockTableSection() {
   if (!HBNGAnnotationInfos.empty()) {
     OutStreamer->switchSection(OutContext.getObjectFileInfo()->getHBNGBasicBlockTableSection());
      for (auto &AnnotationInfo : HBNGAnnotationInfos) {
-      // A block with no instruction has no text and no entry: its address is
-      // the next block's.
-      if (AnnotationInfo.Annotations.empty())
+      // A block with no instruction has no annotations and no entry: its
+      // address is the next block's.
+      if (!AnnotationInfo.NumInstrs)
         continue;
       MCSymbol *Sym = AnnotationInfo.BBSymbol;
       MCSymbol *AnnotSym = AnnotationInfo.BBAnnotSymbol;
@@ -1213,8 +1215,8 @@ void AArch64AsmPrinter::emitHBNGBasicBlockTableSection() {
       // resolves them as absolute 32-bit relocations.
       OutStreamer->emitValue(MCSymbolRefExpr::create(Sym, OutContext), 4);
       OutStreamer->emitValue(MCSymbolRefExpr::create(AnnotSym, OutContext), 4);
-      // Instruction count with the waypoint bit, send count and the
-      // instruction index of each send, 16 bits each, padded to 4 bytes.
+      // Instruction count with the waypoint bit, send count, word count and
+      // the instruction index of each send, 16 bits each, padded to 4 bytes.
       if (AnnotationInfo.NumInstrs > hbng::MaxBlockInstrs)
         report_fatal_error("HBNG: block " + Sym->getName() +
                            " too long for the block table");
@@ -1223,11 +1225,24 @@ void AArch64AsmPrinter::emitHBNGBasicBlockTableSection() {
         Count |= hbng::WaypointBit;
       OutStreamer->emitIntValue(Count, 2);
       OutStreamer->emitIntValue(AnnotationInfo.SendIndices.size(), 2);
+      OutStreamer->emitIntValue(AnnotationInfo.Words.size(), 2);
       for (unsigned Idx : AnnotationInfo.SendIndices)
         OutStreamer->emitIntValue(Idx, 2);
       OutStreamer->emitValueToAlignment(Align(hbng::EntryAlign));
     }
   }
+}
+
+// The object's annotation format, one byte, in a section that is not loaded.
+void AArch64AsmPrinter::emitHBNGFormSections() {
+  if (HBNGAnnotationInfos.empty())
+    return;
+  bool Binary = HBNGAnnotationInfos.front().Binary;
+  OutStreamer->switchSection(
+      OutContext.getELFSection(hbng::FormatSection, ELF::SHT_PROGBITS, 0));
+  OutStreamer->emitIntValue(
+      uint8_t(Binary ? hbng::AnnotFormat::Binary : hbng::AnnotFormat::Text),
+      1);
 }
 
 // The untracked functions' code, as pairs of 32-bit start and end addresses,

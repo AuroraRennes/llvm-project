@@ -101,8 +101,9 @@ define i64 @vla(i64 %n) {
 }
 
 ; The table entries: instruction count with the waypoint bit (0x8000, both
-; blocks end in a ret), number of sends, then the instruction index of each
-; send (0 twice for the stp of compose), padded to 4 bytes.
+; blocks end in a ret), number of sends, number of words (0 with text), then
+; the instruction index of each send (0 twice for the stp of compose), padded
+; to 4 bytes.
 ; TBL:         .section .hbngbbt
 ; TBL-NEXT:    .word HBNG_compose
 ; TBL-NEXT:    .word HBNG_compose_annot
@@ -110,11 +111,13 @@ define i64 @vla(i64 %n) {
 ; TBL-NEXT:    .hword 2
 ; TBL-NEXT:    .hword 0
 ; TBL-NEXT:    .hword 0
+; TBL-NEXT:    .hword 0
 ; TBL-NEXT:    .p2align 2
 ; TBL-NEXT:    .word HBNG_lo12
 ; TBL-NEXT:    .word HBNG_lo12_annot
 ; TBL-NEXT:    .hword 32774
 ; TBL-NEXT:    .hword 2
+; TBL-NEXT:    .hword 0
 ; TBL-NEXT:    .hword 1
 ; TBL-NEXT:    .hword 3
 ; TBL-NEXT:    .p2align 2

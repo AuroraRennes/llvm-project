@@ -18,6 +18,7 @@
 //                         block's last instruction is a waypoint (a branch,
 //                         call, return or isb)
 //   uint16_t NumSends;
+//   uint16_t NumWords;    the block's annotation words (0 with text)
 //   uint16_t SendIndex[NumSends];  the instruction of each send, in channel
 //                                  order (twice for an stp)
 //   padding to 4 bytes
@@ -27,7 +28,10 @@
 //
 // A skip range: uint32_t Start; uint32_t End (exclusive).
 //
-// .hbnginfo: uint16_t Version.
+// .hbnginfo: uint16_t Version; uint16_t Format (AnnotFormat).
+//
+// .hbngfmt, in each object, not loaded: one byte, its AnnotFormat. The
+// post-link step checks that they agree and replaces them with .hbnginfo.
 //
 // The annotations of a binary build are 32-bit little-endian words, kind in
 // bits 31:29 (namespace word below). The words of a block run in order; an
@@ -45,24 +49,30 @@ namespace llvm {
 namespace hbng {
 
 /// Bumped with any change to the entry, the index or the annotations.
-constexpr uint16_t FormatVersion = 1;
+constexpr uint16_t FormatVersion = 2;
+
+enum class AnnotFormat : uint8_t { Text = 0, Binary = 1 };
 
 constexpr const char *TableSection = ".hbngbbt";
 constexpr const char *AnnotSection = ".hbngannot";
 constexpr const char *IndexSection = ".hbngidx";
 constexpr const char *SkipSection = ".hbngskip";
 constexpr const char *InfoSection = ".hbnginfo";
+constexpr const char *FormatSection = ".hbngfmt";
 
 constexpr unsigned EntryAlign = 4;
-/// The fixed part of an entry: two addresses, the count and the send count.
-constexpr unsigned EntryHeaderSize = 12;
+/// The fixed part of an entry: two addresses, the count, the send count and
+/// the word count.
+constexpr unsigned EntryHeaderSize = 14;
+constexpr unsigned EntryNumSendsOffset = 10;
+constexpr unsigned EntryNumWordsOffset = 12;
 constexpr unsigned SendIndexSize = 2;
 constexpr uint16_t WaypointBit = 0x8000;
 constexpr unsigned MaxBlockInstrs = 0x7fff;
 
 constexpr unsigned IndexRecordSize = 8;
 constexpr unsigned SkipRecordSize = 8;
-constexpr unsigned InfoSize = 2;
+constexpr unsigned InfoSize = 4;
 
 /// The size of an entry with NumSends sends, padding included.
 constexpr size_t entrySize(unsigned NumSends) {

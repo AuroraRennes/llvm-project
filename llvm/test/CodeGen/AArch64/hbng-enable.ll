@@ -25,6 +25,7 @@
 ; ON-NEXT:     .hword 32771
 ; ON-NEXT:     .hword 1
 ; ON-NEXT:     .hword 0
+; ON-NEXT:     .hword 0
 ; ON-NEXT:     .p2align 2
 
 ; ERR: HBNG: x18 holds the STM address and must be reserved (-ffixed-x18), in function 'load'

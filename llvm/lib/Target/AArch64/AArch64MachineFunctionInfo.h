@@ -55,6 +55,7 @@ enum class SignReturnAddress {
 //                         channel order (twice for an stp)
 //      (6) EndsInWaypoint: the last instruction is a branch, call, return or
 //                         isb, for which the trace emits an atom
+//      (7) Words:         the binary annotations instead of the text
 struct HBNGAnnotationInfo {
   MCSymbol *BBSymbol;
   MCSymbol *BBAnnotSymbol;
@@ -62,6 +63,8 @@ struct HBNGAnnotationInfo {
   unsigned NumInstrs = 0;
   std::vector<unsigned> SendIndices;
   bool EndsInWaypoint = false;
+  bool Binary = false;
+  std::vector<uint32_t> Words;
 };
 
 /// AArch64FunctionInfo - This class is derived from MachineFunctionInfo and

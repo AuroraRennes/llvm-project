@@ -43,7 +43,10 @@ exit:
 ; CHECK-NEXT:  .hword 32771
 ; CHECK-NEXT:  .hword 1
 ; CHECK-NEXT:  .hword 0
+; CHECK-NEXT:  .hword 0
 ; CHECK-NEXT:  .p2align 2
+; CHECK-NEXT:  .section .hbngfmt,"",@progbits
+; CHECK-NEXT:  .byte 0
 ; CHECK-NEXT:  .section .hbngskip,"",@progbits
 ; CHECK-NEXT:  .p2align 2
 ; CHECK-NEXT:  .word start_c

@@ -8,7 +8,8 @@
 //
 // Runs on a linked AArch64 executable: sorts the block table (.hbngbbt) in
 // place by block address, adds its index (.hbngidx) and the format version
-// (.hbnginfo), and fails when the table does not describe the code:
+// and annotation format (.hbnginfo, from the objects' .hbngfmt bytes, which
+// it removes), and fails when the table does not describe the code:
 //   - an entry outside an executable section, or above 32 bits;
 //   - an annotation address outside .hbngannot;
 //   - overlapping entries;
@@ -18,7 +19,8 @@
 //     after nops (alignment padding, executed with no effect), or by a udf
 //     (a call or system call that does not return: reaching it would trap);
 //   - executable code without an entry, other than padding (nop, udf) and the
-//     ranges declared in .hbngskip.
+//     ranges declared in .hbngskip;
+//   - objects with different annotation formats.
 // The layout is in llvm/Support/HBNGFormat.h.
 //
 //===----------------------------------------------------------------------===//
@@ -63,6 +65,8 @@ struct Entry {
   uint64_t Annot;
   uint16_t Count; // without the waypoint bit
   bool Waypoint;
+  uint16_t NumWords;
+  uint16_t NumSends;
   ArrayRef<uint8_t> Bytes;
   uint64_t end() const { return Addr + 4 * uint64_t(Count); }
 };
@@ -112,6 +116,7 @@ public:
   PostLink(const ELF64LEObjectFile &Obj) : Obj(Obj), ELF(Obj.getELFFile()) {}
   Error run(SmallVectorImpl<char> &Table, SmallVectorImpl<char> &Index);
   unsigned numErrors() const { return NumErrors; }
+  hbng::AnnotFormat format() const { return Format; }
 
 private:
   const ELF64LEObjectFile &Obj;
@@ -120,6 +125,7 @@ private:
   std::vector<Entry> Entries;
   std::vector<Range> Skips;
   std::map<uint64_t, StringRef> Symbols;
+  hbng::AnnotFormat Format = hbng::AnnotFormat::Text;
   unsigned NumErrors = 0;
 
   void error(const Twine &Msg) {
@@ -171,14 +177,15 @@ Error PostLink::readTable(ArrayRef<uint8_t> Data) {
                                " of " + hbng::TableSection);
     const uint8_t *P = Data.data() + Off;
     uint16_t Count = endian::read16le(P + 8);
-    uint16_t NumSends = endian::read16le(P + 10);
+    uint16_t NumSends = endian::read16le(P + hbng::EntryNumSendsOffset);
+    uint16_t NumWords = endian::read16le(P + hbng::EntryNumWordsOffset);
     size_t Size = hbng::entrySize(NumSends);
     if (Data.size() - Off < Size)
       return createStringError("truncated entry at offset " + Twine(Off) +
                                " of " + hbng::TableSection);
     Entries.push_back({endian::read32le(P), endian::read32le(P + 4),
                        uint16_t(Count & ~hbng::WaypointBit),
-                       (Count & hbng::WaypointBit) != 0,
+                       (Count & hbng::WaypointBit) != 0, NumWords, NumSends,
                        Data.slice(Off, Size)});
     Off += Size;
   }
@@ -205,7 +212,7 @@ Error PostLink::run(SmallVectorImpl<char> &Table,
   auto Sections = ELF.sections();
   if (!Sections)
     return Sections.takeError();
-  std::optional<ArrayRef<uint8_t>> TableData, SkipData;
+  std::optional<ArrayRef<uint8_t>> TableData, SkipData, FormatData;
   std::optional<Range> Annot;
   for (const auto &Sec : *Sections) {
     Expected<StringRef> Name = ELF.getSectionName(Sec);
@@ -229,6 +236,12 @@ Error PostLink::run(SmallVectorImpl<char> &Table,
         return Data.takeError();
       (*Name == hbng::TableSection ? TableData : SkipData) = *Data;
     }
+    if (*Name == hbng::FormatSection) {
+      auto Data = ELF.getSectionContents(Sec);
+      if (!Data)
+        return Data.takeError();
+      FormatData = *Data;
+    }
     if (*Name == hbng::AnnotSection)
       Annot = Range{Sec.sh_addr, Sec.sh_addr + Sec.sh_size};
   }
@@ -241,6 +254,15 @@ Error PostLink::run(SmallVectorImpl<char> &Table,
   if (SkipData)
     if (Error E = readSkips(*SkipData))
       return E;
+  // One byte per object that has annotations: all the same.
+  if (FormatData && !FormatData->empty()) {
+    uint8_t F = FormatData->front();
+    if (F > uint8_t(hbng::AnnotFormat::Binary))
+      return createStringError("unknown annotation format " + Twine(F));
+    if (any_of(*FormatData, [&](uint8_t B) { return B != F; }))
+      return createStringError("objects with text and binary annotations");
+    Format = hbng::AnnotFormat(F);
+  }
 
   for (const ELFSymbolRef &Sym : Obj.symbols()) {
     Expected<StringRef> Name = Sym.getName();
@@ -396,6 +418,7 @@ int main(int argc, char **argv) {
 
   SmallVector<char, 0> Info(hbng::InfoSize);
   endian::write16le(Info.data(), hbng::FormatVersion);
+  endian::write16le(Info.data() + 2, uint16_t(P.format()));
 
   objcopy::CommonConfig Config;
   Config.InputFilename = InputFile;
@@ -409,6 +432,10 @@ int main(int argc, char **argv) {
                                  Buffer(Index, hbng::IndexSection));
   Config.AddSection.emplace_back(hbng::InfoSection,
                                  Buffer(Info, hbng::InfoSection));
+  if (Error E = Config.ToRemove.addMatcher(objcopy::NameOrPattern::create(
+          hbng::FormatSection, objcopy::MatchStyle::Literal,
+          [](Error E) { return E; })))
+    fail(std::move(E));
   objcopy::ELFConfig ELFConfig;
 
   SmallVector<char, 0> Out;
