@@ -1,10 +1,10 @@
 ; A block has at most 32 sends: one with 80 (default sends) or 44 (sends
 ; before register allocation) is ended before its 33rd, without the waypoint
-; bit, and its sends and forms start again.
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-block-forms -O2 < %s | FileCheck %s
+; bit, and its sends and forms start again. Every form's words are checked.
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-block-forms -hbng-annot-format=binary -hbng-serialize-verify -O2 < %s | FileCheck %s
 ; RUN: llc -mtriple=aarch64-linux-musl -hbng -hbng-prera-sends -hbng-block-forms -O2 < %s | FileCheck %s --check-prefix=PRERA
 
-; Instruction count with the waypoint bit, then sends.
+; Instruction count with the waypoint bit, sends, words.
 ; CHECK-LABEL: .section .hbngbbt
 ; CHECK:       .word HBNG_many_annot
 ; CHECK-NEXT:  .hword 61

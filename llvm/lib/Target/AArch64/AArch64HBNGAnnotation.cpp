@@ -257,6 +257,23 @@ std::string TermPool::str(Term T) const {
   return R;
 }
 
+SmallVector<TermPart, 4> TermPool::parts(Term T) const {
+  SmallVector<TermPart, 4> R;
+  for (const auto &[Id, F] : P->Sums[T.Sum].Coeffs) {
+    const Atom &A = P->Atoms[Id];
+    TermPart Part;
+    Part.K = TermPart::Kind(A.K);
+    Part.Coeff = F;
+    Part.Name = A.Text;
+    Part.Inner = A.Inner;
+    Part.ExtKind = A.ExtKind;
+    Part.Shift = A.Shift;
+    Part.Mask = A.Mask;
+    R.push_back(Part);
+  }
+  return R;
+}
+
 bool TermPool::less(Term A, Term B) const {
   if (A.Sum != B.Sum)
     return P->Sums[A.Sum].Key < P->Sums[B.Sum].Key;

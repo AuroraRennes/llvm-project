@@ -41,6 +41,18 @@ struct Term {
 // How a register offset is extended (ldr x0, [x1, w2, sxtw #3]).
 enum class Ext { UXTW, SXTW, UXTX, SXTX };
 
+// One part of a sum: Coeff times a symbol (Name: "<SP>", "S3", "LO12@20"),
+// an extension of Inner (UXTW or SXTW, then Shift) or Inner & Mask.
+struct TermPart {
+  enum Kind : uint8_t { Symbol, Extend, Masked } K = Symbol;
+  uint64_t Coeff = 1;
+  StringRef Name;
+  Term Inner;
+  Ext ExtKind = Ext::UXTW;
+  unsigned Shift = 0;
+  uint64_t Mask = 0;
+};
+
 // The terms of one function.
 class TermPool {
 public:
@@ -81,6 +93,8 @@ public:
 
   // T as the annotations spell it: "<X1> + 8*<X2> - 16".
   std::string str(Term T) const;
+  // The parts of T's sum, in order; its constant is T.Const.
+  SmallVector<TermPart, 4> parts(Term T) const;
   // Orders terms the same way whatever the order they were interned in.
   bool less(Term A, Term B) const;
 
