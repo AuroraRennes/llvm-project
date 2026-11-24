@@ -3,9 +3,9 @@
 // A form's transfer as the coprocessor's 32-bit words.
 //
 // A form reads every location at its entry; the words run in order. Each
-// written location becomes a task (an OR into an X register, a store),
-// ordered so that a location is read before a task overwrites it. A cycle
-// is broken by copying the location into a temporary first. A stored
+// written location becomes a task (an OR into an X register, a store, a V
+// operation), ordered so that a location is read before a task overwrites it.
+// A cycle is broken by copying the location into a temporary first. A stored
 // value that no single register holds is computed into a temporary, or taken
 // from a destination that computes the same value. SP and FP updates come
 // last, since every address reads them at the form's entry.
@@ -31,10 +31,10 @@ using namespace llvm::hbng;
 
 namespace {
 
-// Locations: an X register (31: SP's tag), or bytes [Lo, Hi) of memory at
-// one sum (Id), Lo the constant.
+// Locations: an X register (31: SP's tag), bytes [Lo, Hi) of a V register,
+// or bytes [Lo, Hi) of memory at one sum (Id), Lo the constant.
 struct Span {
-  enum Space : uint8_t { X, M } S = X;
+  enum Space : uint8_t { X, V, M } S = X;
   unsigned Id = 0;
   int64_t Lo = 0, Hi = 1;
 
@@ -55,32 +55,42 @@ bool mayOverlap(const Span &R, const Span &W) {
   return R.Id == W.Id && R.Lo < W.Hi && W.Lo < R.Hi;
 }
 
-// What an OR into a register reads at the form's entry: X registers and
-// memory ranges (each ORed into one tag).
+// What an OR into a register reads at the form's entry: X registers, memory
+// ranges (each ORed into one tag) and V bytes.
 struct Value {
   std::vector<unsigned> Regs;
-  std::vector<Span> Mems;
-  bool empty() const { return Regs.empty() && Mems.empty(); }
+  std::vector<Span> Mems, Vs;
+  bool empty() const { return Regs.empty() && Mems.empty() && Vs.empty(); }
   bool operator==(const Value &O) const {
-    return Regs == O.Regs && Mems == O.Mems;
+    return Regs == O.Regs && Mems == O.Mems && Vs == O.Vs;
   }
   bool operator<(const Value &O) const {
-    return std::tie(Regs, Mems) < std::tie(O.Regs, O.Mems);
+    return std::tie(Regs, Mems, Vs) < std::tie(O.Regs, O.Mems, O.Vs);
   }
 };
 
 struct Task {
   enum Kind : uint8_t {
-    XDst,  // Xd <- Val
-    Temp,  // T <- Val, for a store
-    Save,  // T <- a location read before it is overwritten (Val)
-    Store, // M[Out] <- SrcReg, Z or a provider
+    XDst,   // Xd <- Val
+    Temp,   // T <- Val, for a store
+    Save,   // T <- a location read before it is overwritten (Val)
+    Store,  // M[Out] <- SrcReg, Z or a provider
+    VLoad,  // V[Out] <- M[In] byte for byte
+    VStore, // M[Out] <- V[In] byte for byte
+    VMove,  // V[Out] <- V[In]
+    VClear, // V[Out] <- 0
   } K;
   Span Out;
   bool HasOut = false;
   Value Val;
+  Span In;
+  bool HasIn = false;
   int SrcReg = -1;  // a Store's register; -1: Z, or Provs[0]
   bool Acc = false; // a Store ORing into the bytes' own tags
+  // A V write: the bytes written, and whether the register's bytes above
+  // them are cleared too (Out then reaches 16).
+  unsigned Len = 0;
+  bool Z = false;
   // The tasks whose result this one reads.
   std::vector<int> Provs;
 };
@@ -106,6 +116,7 @@ void offsetWords(int64_t C, SmallVectorImpl<uint32_t> &W) {
 }
 
 const uint32_t ZeroField = word::field(word::ZeroReg, false);
+const uint32_t VZeroField = word::field(word::VZero, true);
 
 class FormSerializer {
   const TermPool &Pool;
@@ -130,11 +141,13 @@ private:
   using ByteList = std::vector<std::pair<Loc, const Dep *>>;
   Value valueOf(const LocSet &Srcs);
   void memoryWrites(const std::map<Loc, Dep> &Deps);
+  void vectorWrites(const std::map<Loc, Dep> &Deps);
+  void mergeClears();
   void reuse();
   int provider(const Value &V);
   bool order(std::vector<int> &Order);
   bool allocate(const std::vector<int> &Order);
-  std::vector<Span> reads(const Task &T) const;
+  std::vector<std::pair<Span, bool>> reads(const Task &T) const;
   int save(const Span &S, std::map<Span, int> &Saved,
            const std::vector<bool> &Done);
   void replace(Task &T, const Span &S, int By);
@@ -142,7 +155,8 @@ private:
   // Encoding.
   void put(uint32_t W, const Exts &E = {});
   bool address(Term A, unsigned &Base, int32_t &Off, Exts &E);
-  void emitMem(word::Kind K, uint32_t R, bool Acc, const Span &M);
+  void emitMem(word::Kind K, uint32_t R, bool Acc, const Span &M,
+               unsigned VStart = 0);
   uint32_t xreg(unsigned N);
   uint32_t provReg(int P);
   void emitOr(uint32_t D, const Task &T);
@@ -151,7 +165,8 @@ private:
   void values(const Transfer &T);
 };
 
-// Memory bytes grouped into ranges of consecutive constants at one sum.
+// Memory bytes grouped into ranges of consecutive constants at one sum, V
+// bytes into ranges of one register.
 Value FormSerializer::valueOf(const LocSet &Srcs) {
   Value V;
   for (const Loc &L : Srcs) {
@@ -169,21 +184,28 @@ Value FormSerializer::valueOf(const LocSet &Srcs) {
       break;
     }
     case Loc::VByte:
-      llvm_unreachable("HBNG: V bytes are not serialized");
+      if (!V.Vs.empty() && V.Vs.back().Id == L.N && V.Vs.back().Hi == L.B)
+        ++V.Vs.back().Hi;
+      else
+        V.Vs.push_back({Span::V, L.N, L.B, L.B + 1});
+      break;
     }
   }
   std::sort(V.Regs.begin(), V.Regs.end());
   return V;
 }
 
-// The memory bytes written, as runs of bytes that all get the same tag
-// (Store), or each byte its own tag ORed with it.
+// The memory bytes written, as runs: byte for byte from V bytes (VStore),
+// else the same tag to every byte (Store).
 void FormSerializer::memoryWrites(const std::map<Loc, Dep> &Deps) {
   ByteList Bytes;
   for (const auto &[L, D] : Deps)
     if (L.K == Loc::Mem)
       Bytes.push_back({L, &D});
   // Sorted by sum, then constant (Loc's order compares the constant signed).
+  auto Single = [](const Dep &D) -> const Loc * {
+    return D.Srcs.size() == 1 ? &*D.Srcs.begin() : nullptr;
+  };
   size_t I = 0;
   while (I < Bytes.size()) {
     const Loc &L = Bytes[I].first;
@@ -192,10 +214,37 @@ void FormSerializer::memoryWrites(const std::map<Loc, Dep> &Deps) {
              int64_t(Bytes[J].first.Addr.Const) ==
                  int64_t(L.Addr.Const) + int64_t(J - I);
     };
+    // Byte for byte: source byte k + i for destination byte i.
+    auto Exact = [&](Loc::Kind K) {
+      const Loc *S0 = Single(*Bytes[I].second);
+      size_t J = I;
+      if (!S0 || S0->K != K)
+        return J;
+      for (J = I + 1; Next(J) && J - I < 16; ++J) {
+        const Loc *S = Single(*Bytes[J].second);
+        int64_t D = int64_t(J - I);
+        if (!S || S->K != K)
+          break;
+        if (K == Loc::VByte &&
+            (S->N != S0->N || int64_t(S->B) != int64_t(S0->B) + D))
+          break;
+      }
+      return J;
+    };
     int64_t C = int64_t(L.Addr.Const);
     Task T;
     T.HasOut = true;
-    size_t End;
+    size_t End = Exact(Loc::VByte);
+    if (End > I) {
+      const Loc *S0 = Single(*Bytes[I].second);
+      T.K = Task::VStore;
+      T.HasIn = true;
+      T.In = {Span::V, S0->N, S0->B, int64_t(S0->B + (End - I))};
+      T.Out = {Span::M, L.Addr.Sum, C, C + int64_t(End - I)};
+      Tasks.push_back(std::move(T));
+      I = End;
+      continue;
+    }
     // The same sources for every byte of the run, or each byte its own tag
     // ORed with the same sources (an atomic OR: a store with accumulate).
     const Dep &D = *Bytes[I].second;
@@ -225,13 +274,90 @@ void FormSerializer::memoryWrites(const std::map<Loc, Dep> &Deps) {
     Value V = valueOf(Srcs);
     if (V.empty())
       T.SrcReg = -1;
-    else if (V.Regs.size() == 1 && V.Mems.empty())
+    else if (V.Regs.size() == 1 && V.Mems.empty() && V.Vs.empty())
       T.SrcReg = int(V.Regs[0]);
     else
       T.Val = std::move(V); // computed into a register below
     T.Out = {Span::M, L.Addr.Sum, C, C + int64_t(End - I)};
     Tasks.push_back(std::move(T));
     I = End;
+  }
+}
+
+// The V bytes written, as runs per register: loads, moves and clears.
+void FormSerializer::vectorWrites(const std::map<Loc, Dep> &Deps) {
+  ByteList Bytes;
+  for (const auto &[L, D] : Deps)
+    if (L.K == Loc::VByte)
+      Bytes.push_back({L, &D});
+  auto One = [](const Dep &D) -> const Loc * {
+    return D.Srcs.size() == 1 ? &*D.Srcs.begin() : nullptr;
+  };
+  size_t I = 0;
+  while (I < Bytes.size()) {
+    const Loc &L = Bytes[I].first;
+    const Dep &D = *Bytes[I].second;
+    const Loc *S0 = One(D);
+    // How far the run from byte I goes, byte J's source matching Same(J).
+    auto Run = [&](function_ref<bool(const Dep &, int64_t)> Same) {
+      size_t J = I + 1;
+      while (J < Bytes.size() && Bytes[J].first.N == L.N &&
+             Bytes[J].first.B == L.B + (J - I) &&
+             Same(*Bytes[J].second, int64_t(J - I)))
+        ++J;
+      return J;
+    };
+    Task T;
+    T.HasOut = true;
+    size_t End;
+    if (D.Srcs.empty()) {
+      T.K = Task::VClear;
+      End = Run([](const Dep &E, int64_t) { return E.Srcs.empty(); });
+    } else if (S0 && S0->K == Loc::Mem) {
+      T.K = Task::VLoad;
+      End = Run([&](const Dep &E, int64_t K) {
+        const Loc *S = One(E);
+        return S && S->K == Loc::Mem && S->Addr.Sum == S0->Addr.Sum &&
+               int64_t(S->Addr.Const) == int64_t(S0->Addr.Const) + K;
+      });
+      T.HasIn = true;
+      int64_t SC = int64_t(S0->Addr.Const);
+      T.In = {Span::M, S0->Addr.Sum, SC, SC + int64_t(End - I)};
+    } else if (S0 && S0->K == Loc::VByte) {
+      T.K = Task::VMove;
+      End = Run([&](const Dep &E, int64_t K) {
+        const Loc *S = One(E);
+        return S && S->K == Loc::VByte && S->N == S0->N &&
+               int64_t(S->B) == int64_t(S0->B) + K;
+      });
+      T.HasIn = true;
+      T.In = {Span::V, S0->N, S0->B, int64_t(S0->B + (End - I))};
+    } else {
+      Transfer Part;
+      Part.Deps.emplace(L, D);
+      unencodable("unsupported", Part);
+      End = I + 1;
+    }
+    T.Out = {Span::V, L.N, L.B, int64_t(L.B + (End - I))};
+    T.Len = unsigned(End - I);
+    Tasks.push_back(std::move(T));
+    I = End;
+  }
+}
+
+// A clear of a V register's bytes above a move, into that word.
+void FormSerializer::mergeClears() {
+  for (size_t C = 0; C < Tasks.size(); ++C) {
+    if (Tasks[C].K != Task::VClear || Tasks[C].Out.Hi != 16)
+      continue;
+    for (Task &P : Tasks)
+      if (P.K == Task::VMove && !P.Z && P.Out.Id == Tasks[C].Out.Id &&
+          P.Out.Hi == Tasks[C].Out.Lo) {
+        P.Z = true;
+        P.Out.Hi = 16;
+        Tasks.erase(Tasks.begin() + C--);
+        break;
+      }
   }
 }
 
@@ -275,7 +401,7 @@ void FormSerializer::reuse() {
   }
   std::map<Span, int> ByRange;
   for (const auto &[V, I] : ByValue)
-    if (V.Regs.empty() && V.Mems.size() == 1)
+    if (V.Regs.empty() && V.Vs.empty() && V.Mems.size() == 1)
       ByRange[V.Mems[0]] = I;
   for (size_t I = 0; I < Tasks.size(); ++I) {
     Task &T = Tasks[I];
@@ -288,7 +414,7 @@ void FormSerializer::reuse() {
       continue;
     }
     Value Own = T.Val;
-    if (Own.Mems.size() + Own.Regs.size() < 2)
+    if (Own.Mems.size() + Own.Regs.size() + Own.Vs.size() < 2)
       continue;
     for (const Span &M : Own.Mems) {
       auto It = ByRange.find(M);
@@ -304,15 +430,19 @@ void FormSerializer::reuse() {
   }
 }
 
-// What T reads at the form's entry.
-std::vector<Span> FormSerializer::reads(const Task &T) const {
-  std::vector<Span> R;
+// What T reads at the form's entry, and whether byte for byte.
+std::vector<std::pair<Span, bool>> FormSerializer::reads(const Task &T) const {
+  std::vector<std::pair<Span, bool>> R;
   for (unsigned N : T.Val.Regs)
-    R.push_back(Span::x(N));
+    R.push_back({Span::x(N), false});
   for (const Span &M : T.Val.Mems)
-    R.push_back(M);
+    R.push_back({M, false});
+  for (const Span &V : T.Val.Vs)
+    R.push_back({V, false});
   if (T.SrcReg >= 0)
-    R.push_back(Span::x(unsigned(T.SrcReg)));
+    R.push_back({Span::x(unsigned(T.SrcReg)), false});
+  if (T.HasIn)
+    R.push_back({T.In, true});
   return R;
 }
 
@@ -326,8 +456,10 @@ int FormSerializer::save(const Span &S, std::map<Span, int> &Saved,
   Value Want;
   if (S.S == Span::X)
     Want.Regs = {S.Id};
-  else
+  else if (S.S == Span::M)
     Want.Mems = {S};
+  else
+    Want.Vs = {S};
   for (size_t P = 0; P < Done.size(); ++P)
     if (Done[P] && (Tasks[P].K == Task::XDst || Tasks[P].K == Task::Temp ||
                     Tasks[P].K == Task::Save) &&
@@ -352,7 +484,7 @@ void FormSerializer::replace(Task &T, const Span &S, int By) {
   };
   if (S.S == Span::X && Drop(T.Val.Regs, S.Id))
     return;
-  if (Drop(T.Val.Mems, S))
+  if (Drop(T.Val.Mems, S) || Drop(T.Val.Vs, S))
     return;
   if (S.S == Span::X && T.SrcReg == int(S.Id)) {
     T.SrcReg = -1;
@@ -375,7 +507,7 @@ bool FormSerializer::order(std::vector<int> &Order) {
       return false;
     for (size_t A = 0; A < Tasks.size(); ++A)
       if (A != B && !Done[A])
-        for (const Span &S : reads(Tasks[A]))
+        for (const auto &[S, Exact] : reads(Tasks[A]))
           if (mayOverlap(S, Tasks[B].Out))
             return true;
     return false;
@@ -420,8 +552,11 @@ bool FormSerializer::order(std::vector<int> &Order) {
     for (size_t A = 0; A < N; ++A) {
       if (A == B || Done[A])
         continue;
-      for (const Span &S : reads(Tasks[A]))
+      for (const auto &[S, Exact] : reads(Tasks[A]))
         if (mayOverlap(S, Out)) {
+          // Bytes read byte for byte are not saved yet.
+          if (Exact)
+            return false;
           int By = save(S, Saved, Done);
           replace(Tasks[A], S, By);
         }
@@ -575,19 +710,24 @@ bool FormSerializer::address(Term A, unsigned &Base, int32_t &Off, Exts &E) {
   return true;
 }
 
-// A memory word of kind K for the bytes of M, with register field R.
-void FormSerializer::emitMem(word::Kind K, uint32_t R, bool Acc,
-                             const Span &M) {
+// A memory word of kind K for the bytes of M, with register field R, and a V
+// word's start byte.
+void FormSerializer::emitMem(word::Kind K, uint32_t R, bool Acc, const Span &M,
+                             unsigned VStart) {
+  bool IsV = K == word::KindVLoad || K == word::KindVStore;
   unsigned Base, N = M.size();
   int32_t Off;
   Exts E;
   if (!address(base(M), Base, Off, E))
     return;
   unsigned Size = word::SizeLength;
-  if (isPowerOf2_32(N) && Log2_32(N) <= word::MaxLogSize)
+  if (isPowerOf2_32(N) && Log2_32(N) <= (IsV ? word::MaxVLogSize
+                                             : word::MaxLogSize))
     Size = Log2_32(N);
   else
     E.W.push_back(word::ext(word::ExtLength, N));
+  if (VStart)
+    E.W.push_back(word::laneExt(VStart, 0, 0, word::LaneSameGroup));
   put(word::mem(K, R, Acc, Base, Size, Off), E);
 }
 
@@ -606,7 +746,7 @@ uint32_t FormSerializer::provReg(int P) {
 }
 
 // D <- T's value: register words two sources at a time (D itself first when
-// it is one, read at the entry), then loads ORed in.
+// it is one, read at the entry), then loads and V unions ORed in.
 void FormSerializer::emitOr(uint32_t D, const Task &T) {
   SmallVector<uint32_t, 4> Xs;
   for (unsigned N : T.Val.Regs)
@@ -627,6 +767,11 @@ void FormSerializer::emitOr(uint32_t D, const Task &T) {
     emitMem(word::KindLoad, D, Written, M);
     Written = true;
   }
+  for (const Span &V : T.Val.Vs) {
+    put(word::vx(word::VToX, D, word::field(V.Id, false),
+                 Written ? D : ZeroField, unsigned(V.Lo), V.size()));
+    Written = true;
+  }
   if (!Written)
     put(word::reg(D, ZeroField, ZeroField));
 }
@@ -640,6 +785,7 @@ void FormSerializer::emitStore(const Task &T) {
 
 void FormSerializer::emit(int I) {
   const Task &T = Tasks[I];
+  uint32_t VD = word::field(T.Out.Id, false);
   switch (T.K) {
   case Task::XDst:
     emitOr(xreg(T.Out.Id), T);
@@ -650,6 +796,20 @@ void FormSerializer::emit(int I) {
     break;
   case Task::Store:
     emitStore(T);
+    break;
+  case Task::VLoad:
+    emitMem(word::KindVLoad, VD, false, T.In, unsigned(T.Out.Lo));
+    break;
+  case Task::VStore:
+    emitMem(word::KindVStore, word::field(T.In.Id, false), false, T.Out,
+            unsigned(T.In.Lo));
+    break;
+  case Task::VMove:
+    put(word::vmove(VD, word::field(T.In.Id, false), unsigned(T.Out.Lo),
+                    unsigned(T.In.Lo), T.Len, T.Z));
+    break;
+  case Task::VClear:
+    put(word::vmove(VD, VZeroField, unsigned(T.Out.Lo), 0, T.Len, false));
     break;
   }
 }
@@ -707,15 +867,6 @@ Serialized FormSerializer::run(const Transfer &T) {
                                                 : word::OpAlarm));
     return std::move(R);
   }
-  bool Supported = true;
-  for (const auto &[L, D] : T.Deps)
-    Supported &= L.K != Loc::VByte && none_of(D.Srcs, [](const Loc &S) {
-                   return S.K == Loc::VByte;
-                 });
-  if (!Supported) {
-    unencodable("unsupported", T);
-    return std::move(R);
-  }
   for (const auto &[L, D] : T.Deps)
     if (L.K == Loc::Reg) {
       Task X;
@@ -726,6 +877,10 @@ Serialized FormSerializer::run(const Transfer &T) {
       Tasks.push_back(std::move(X));
     }
   memoryWrites(T.Deps);
+  vectorWrites(T.Deps);
+  mergeClears();
+  if (!R.ok())
+    return std::move(R);
   // Values that need a register: a destination's or a temporary.
   for (size_t I = 0; I < Tasks.size(); ++I) {
     const Task &K = Tasks[I];
@@ -767,18 +922,23 @@ class Runner {
   std::map<unsigned, unsigned> Lo12At; // word index -> instruction offset
   std::array<LocSet, 32> X;            // 31: SP's tag
   std::array<LocSet, word::NumTemps> T;
+  std::array<std::array<LocSet, 16>, 32> V;
   std::map<Loc, LocSet> Mem;
   Term SP, FP;
   std::string Err;
   LocSet Empty;
+  std::array<LocSet, 16> Zeros;
 
 public:
   Runner(TermPool &Pool, const Serialized &S)
       : Pool(Pool), Words(S.Words), SP(Pool.sp()), FP(Pool.fp()) {
     for (const Lo12Fixup &F : S.Fixups)
       Lo12At[F.Word] = F.Offset;
-    for (unsigned N = 0; N < 32; ++N)
+    for (unsigned N = 0; N < 32; ++N) {
       X[N] = {Loc::x(N)};
+      for (unsigned B = 0; B < 16; ++B)
+        V[N][B] = {Loc::v(N, B)};
+    }
   }
   void run();
   std::string compare(const Transfer &Form);
@@ -787,7 +947,7 @@ private:
   // A word's extension words.
   struct Ext {
     SmallVector<uint32_t, 2> Index, Offset;
-    std::optional<uint32_t> Length, Align;
+    std::optional<uint32_t> Length, Lane, Align;
     std::optional<unsigned> Lo12;
   };
   bool fail(const Twine &Why) {
@@ -796,6 +956,7 @@ private:
     return false;
   }
   LocSet *xf(uint32_t F, bool Write);
+  std::array<LocSet, 16> *vf(uint32_t F, bool Write);
   LocSet memAt(Term A) {
     auto It = Mem.find(Loc::mem(A));
     return It != Mem.end() ? It->second : LocSet{Loc::mem(A)};
@@ -803,7 +964,8 @@ private:
   bool exts(size_t &I, unsigned Allowed, Ext &E);
   bool code(unsigned C, Term &A);
   bool address(uint32_t W, const Ext &E, Term &A);
-  bool memory(uint32_t W, const Ext &E);
+  bool memory(uint32_t W, const Ext &E, bool IsV);
+  bool vreg(uint32_t W, const Ext &E);
   bool step(size_t &I);
 };
 
@@ -821,6 +983,19 @@ LocSet *Runner::xf(uint32_t F, bool Write) {
     return &Empty;
   }
   fail("bad X field " + Twine(F));
+  return nullptr;
+}
+
+std::array<LocSet, 16> *Runner::vf(uint32_t F, bool Write) {
+  unsigned N = F >> 1;
+  if (!(F & 1))
+    return &V[N];
+  if (N == word::VZero && !Write) {
+    for (LocSet &S : Zeros)
+      S.clear();
+    return &Zeros;
+  }
+  fail("bad V field " + Twine(F));
   return nullptr;
 }
 
@@ -853,6 +1028,9 @@ bool Runner::exts(size_t &I, unsigned Allowed, Ext &E) {
       break;
     case word::ExtLength:
       E.Length = P;
+      break;
+    case word::ExtLane:
+      E.Lane = P;
       break;
     case word::ExtAlign:
       E.Align = P;
@@ -918,10 +1096,10 @@ bool Runner::address(uint32_t W, const Ext &E, Term &A) {
   return true;
 }
 
-// An X load or store.
-bool Runner::memory(uint32_t W, const Ext &E) {
+// An X or V load or store.
+bool Runner::memory(uint32_t W, const Ext &E, bool IsV) {
   unsigned K = word::kindOf(W);
-  bool IsLoad = K == word::KindLoad;
+  bool IsLoad = K == word::KindLoad || K == word::KindVLoad;
   bool Acc = word::memAcc(W);
   unsigned Size = word::memSize(W);
   Term A;
@@ -934,30 +1112,98 @@ bool Runner::memory(uint32_t W, const Ext &E) {
     N = *E.Length;
   } else if (E.Length) {
     return fail("LENGTH with a size");
-  } else if (Size > word::MaxLogSize) {
+  } else if (Size > (IsV ? word::MaxVLogSize : word::MaxLogSize)) {
     return fail("bad size " + Twine(Size));
   } else {
     N = 1u << Size;
   }
-  LocSet *R = xf(word::fieldD(W), IsLoad);
+  if (!IsV) {
+    LocSet *R = xf(word::fieldD(W), IsLoad);
+    if (!R)
+      return false;
+    if (IsLoad) {
+      LocSet U = Acc ? *R : LocSet();
+      for (unsigned K = 0; K < N; ++K) {
+        LocSet M = memAt(Pool.plus(A, K));
+        U.insert(M.begin(), M.end());
+      }
+      *R = std::move(U);
+    } else {
+      LocSet Src = *R;
+      for (unsigned K = 0; K < N; ++K) {
+        Term B = Pool.plus(A, K);
+        LocSet U = Acc ? memAt(B) : LocSet();
+        U.insert(Src.begin(), Src.end());
+        Mem[Loc::mem(B)] = std::move(U);
+      }
+    }
+    return true;
+  }
+  unsigned S = E.Lane ? *E.Lane >> 22 & 15 : 0;
+  if (E.Lane && (*E.Lane & 0x3fffff) != word::LaneSameGroup << 11)
+    return fail("a V memory word's LANE with more than a start");
+  if (S + N > 16)
+    return fail("V bytes beyond 16");
+  auto *R = vf(word::fieldD(W), IsLoad);
   if (!R)
     return false;
-  if (IsLoad) {
-    LocSet U = Acc ? *R : LocSet();
-    for (unsigned K = 0; K < N; ++K) {
-      LocSet M = memAt(Pool.plus(A, K));
+  for (unsigned K = 0; K < N; ++K) {
+    Term B = Pool.plus(A, K);
+    if (IsLoad) {
+      LocSet U = Acc ? (*R)[S + K] : LocSet();
+      LocSet M = memAt(B);
       U.insert(M.begin(), M.end());
-    }
-    *R = std::move(U);
-  } else {
-    LocSet Src = *R;
-    for (unsigned K = 0; K < N; ++K) {
-      Term B = Pool.plus(A, K);
+      (*R)[S + K] = std::move(U);
+    } else {
       LocSet U = Acc ? memAt(B) : LocSet();
-      U.insert(Src.begin(), Src.end());
+      U.insert((*R)[S + K].begin(), (*R)[S + K].end());
       Mem[Loc::mem(B)] = std::move(U);
     }
   }
+  return true;
+}
+
+// A V register operation.
+bool Runner::vreg(uint32_t W, const Ext &E) {
+  unsigned Op = W & 3;
+  if (Op == word::VMove) {
+    if (W >> 2 & 3)
+      return fail("bad MOVE word");
+    unsigned S = W >> 13 & 15, Tt = W >> 9 & 15, N = (W >> 5 & 15) + 1;
+    if (S + N > 16 || Tt + N > 16)
+      return fail("V move beyond 16 bytes");
+    auto *A = vf(word::fieldA(W), false);
+    if (!A)
+      return false;
+    std::array<LocSet, 16> Src = *A;
+    auto *D = vf(word::fieldD(W), true);
+    if (!D)
+      return false;
+    for (unsigned K = 0; K < N; ++K)
+      (*D)[S + K] = Src[Tt + K];
+    if (W >> 4 & 1)
+      for (unsigned K = S + N; K < 16; ++K)
+        (*D)[K].clear();
+    return true;
+  }
+  if (Op != word::VToX)
+    return fail("V operation " + Twine(Op));
+  if (W >> 2 & 1)
+    return fail("bad FROMX/TOX word");
+  unsigned S = W >> 7 & 15, N = (W >> 3 & 15) + 1;
+  if (S + N > 16)
+    return fail("V bytes beyond 16");
+  auto *A = vf(word::fieldA(W), false);
+  LocSet *B = xf(word::fieldB(W), false);
+  if (!A || !B)
+    return false;
+  LocSet U = *B;
+  for (unsigned K = 0; K < N; ++K)
+    U.insert((*A)[S + K].begin(), (*A)[S + K].end());
+  LocSet *D = xf(word::fieldD(W), true);
+  if (!D)
+    return false;
+  *D = std::move(U);
   return true;
 }
 
@@ -990,7 +1236,10 @@ bool Runner::step(size_t &I) {
   }
   case word::KindLoad:
   case word::KindStore:
-    return exts(I, MemExts, E) && memory(W, E);
+    return exts(I, MemExts, E) && memory(W, E, false);
+  case word::KindVLoad:
+  case word::KindVStore:
+    return exts(I, MemExts | 1u << word::ExtLane, E) && memory(W, E, true);
   case word::KindOther: {
     if (word::isControl(W))
       return fail("a control word among a form's words");
@@ -1004,8 +1253,10 @@ bool Runner::step(size_t &I) {
     (W >> 27 & 1 ? FP : SP) = Val;
     return true;
   }
+  case word::KindVReg:
+    return exts(I, 0, E) && vreg(W, E);
   default:
-    return fail("a word of kind " + Twine(word::kindOf(W)));
+    return fail("an extension word without its word");
   }
 }
 
@@ -1044,8 +1295,11 @@ std::string Runner::compare(const Transfer &Form) {
       Err = locName(Pool, L) + ": got " + setName(Pool, Got) + ", want " +
             setName(Pool, Want);
   };
-  for (unsigned N = 0; N < 32; ++N)
+  for (unsigned N = 0; N < 32; ++N) {
     Check(Loc::x(N), X[N]);
+    for (unsigned B = 0; B < 16; ++B)
+      Check(Loc::v(N, B), V[N][B]);
+  }
   for (const auto &[L, D] : Form.Deps)
     if (L.K == Loc::Mem)
       Check(L, memAt(L.Addr));
