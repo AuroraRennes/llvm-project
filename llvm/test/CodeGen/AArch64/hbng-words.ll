@@ -27,6 +27,13 @@
 ;   alarm
 ; CHECK-NEXT:  .word 0x71000000
 ;
+; SP realigned: an ALIGN word.
+; CHECK-LABEL: HBNG_realign_annot:
+;   <SP> <- S0, then:
+;   ALIGN 6
+; CHECK:       .word 0x60000000
+; CHECK-NEXT:  .word 0xf4000006
+;
 ; The object's format: binary.
 ; CHECK:       .section .hbngfmt,"",@progbits
 ; CHECK-NEXT:  .byte 1
@@ -46,4 +53,11 @@ define i64 @sys(i64 %n) {
 define double @alarm(double %x) {
   %r = call double asm "fsqrt ${0:d}, ${1:d}", "=w,w"(double %x)
   ret double %r
+}
+
+define i64 @realign() "frame-pointer"="all" {
+  %a = alloca i64, align 64
+  store volatile i64 1, ptr %a
+  %v = load volatile i64, ptr %a
+  ret i64 %v
 }

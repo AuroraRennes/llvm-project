@@ -440,8 +440,8 @@ void FormSerializer::emit(int I) {
   }
 }
 
-// SP and FP updates, last, each an address term. One that reads the other's
-// entry value goes first.
+// SP and FP updates, last, each an address term, optionally aligned. One
+// that reads the other's entry value goes first.
 void FormSerializer::values(const Transfer &T) {
   auto Reads = [&](const Term &V, StringRef Name) {
     return any_of(Pool.parts(V),
@@ -462,16 +462,27 @@ void FormSerializer::values(const Transfer &T) {
   if (T.FP)
     Updates.insert(FPReadsSP ? Updates.begin() : Updates.end(),
                    {word::DstFP, *T.FP});
-  for (const auto &[Dst, V] : Updates) {
+  for (const auto &[Dst, Full] : Updates) {
+    // An alignment, (A & -2^k): A, then its low k bits cleared.
+    Term V = Full;
+    unsigned Align = 0;
+    auto Outer = Pool.parts(V);
+    if (Outer.size() == 1 && Outer[0].K == TermPart::Masked &&
+        Outer[0].Coeff == 1 && V.Const == 0 && isPowerOf2_64(-Outer[0].Mask)) {
+      V = Outer[0].Inner;
+      Align = Log2_64(-Outer[0].Mask);
+    }
     unsigned Base;
     int32_t Off;
     Exts E;
     if (!address(V, Base, Off, E)) {
       Transfer Part;
-      (Dst == word::DstSP ? Part.SP : Part.FP) = V;
+      (Dst == word::DstSP ? Part.SP : Part.FP) = Full;
       unencodable("value", Part);
       continue;
     }
+    if (Align)
+      E.W.push_back(word::alignExt(Align));
     put(word::value(Dst, Base, Off), E);
   }
 }
@@ -555,7 +566,7 @@ public:
 private:
   // A word's extension words.
   struct Ext {
-    std::optional<uint32_t> Length;
+    std::optional<uint32_t> Length, Align;
   };
   bool fail(const Twine &Why) {
     if (Err.empty())
@@ -608,6 +619,9 @@ bool Runner::exts(size_t &I, unsigned Allowed, Ext &E) {
     case word::ExtLength:
       E.Length = P;
       break;
+    case word::ExtAlign:
+      E.Align = P;
+      break;
     default:
       return fail("reserved extension word " + Twine(K));
     }
@@ -628,13 +642,18 @@ bool Runner::code(unsigned C, Term &A) {
   return true;
 }
 
-// The address of a memory or value word: base and offset.
+// The address of a memory or value word: base, offset, alignment.
 bool Runner::address(uint32_t W, const Ext &E, Term &A) {
   unsigned Base = word::memBase(W);
   A = TermPool::constant(0);
   if (Base != word::NoneCode && !code(Base, A))
     return false;
   A = Pool.plus(A, word::memOff(W));
+  if (E.Align) {
+    if (*E.Align > 63)
+      return fail("bad ALIGN word");
+    A = Pool.mask(A, ~((uint64_t(1) << *E.Align) - 1));
+  }
   return true;
 }
 
@@ -684,6 +703,8 @@ bool Runner::memory(uint32_t W, const Ext &E) {
 // Runs the word at I and its extension words.
 bool Runner::step(size_t &I) {
   uint32_t W = Words[I++];
+  constexpr unsigned AddrExts = 1u << word::ExtAlign;
+  constexpr unsigned MemExts = AddrExts | 1u << word::ExtLength;
   Ext E;
   switch (word::kindOf(W)) {
   case word::KindReg: {
@@ -707,11 +728,11 @@ bool Runner::step(size_t &I) {
   }
   case word::KindLoad:
   case word::KindStore:
-    return exts(I, 1u << word::ExtLength, E) && memory(W, E);
+    return exts(I, MemExts, E) && memory(W, E);
   case word::KindOther: {
     if (word::isControl(W))
       return fail("a control word among a form's words");
-    if (!exts(I, 0, E))
+    if (!exts(I, AddrExts, E))
       return false;
     if (W & (0x1f << 22 | 7 << 13))
       return fail("bad value word");
