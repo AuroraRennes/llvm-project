@@ -3,7 +3,7 @@
 ; (FCVTXNv1i64, named by its source): one lane of the scalar's size, as the
 ; vector forms; a comparison's result is clean, its sources "excl". The bytes
 ; above the scalar are cleared.
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -O2 < %s | FileCheck %s
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-annot-format=text -O2 < %s | FileCheck %s
 
 ; fmulx d0, d0, d1
 ; CHECK-LABEL: HBNG_fmulxd_annot:

@@ -3,7 +3,7 @@
 ; destination's bytes: no line, but the clear above a 64-bit form.
 ; Comparisons give clean results, the operands compared listed under "excl"
 ; (no tag on a comparison result, as for the condition flags).
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -O2 < %s | FileCheck %s
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-annot-format=text -O2 < %s | FileCheck %s
 
 ; and v0.16b, v1.16b, v0.16b
 ; CHECK-LABEL: HBNG_and16_annot:

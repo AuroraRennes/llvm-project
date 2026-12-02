@@ -3,7 +3,7 @@
 ; (ADDHNv4i32_v4i16): output lane i from lane i of both sources, twice as wide
 ; ("per <2e>:<e>"), the bytes above cleared, or, for the "2" forms, into the
 ; upper half of the destination, the lower one kept.
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -O2 < %s | FileCheck %s
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-annot-format=text -O2 < %s | FileCheck %s
 
 ; addhn v0.4h, v0.4s, v1.4s
 ; CHECK-LABEL: HBNG_addhn_annot:

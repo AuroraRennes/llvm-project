@@ -2,7 +2,7 @@
 ; pointer from the pointer and the modifier (paciasp, autibsp: LR from LR and
 ; SP; autia1716: X17 from X17 and X16), and nothing for xpaclri (LR keeps its
 ; tag), pacm and the b-key CFI pseudo (no instruction, no group).
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -O2 < %s | FileCheck %s
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-annot-format=text -O2 < %s | FileCheck %s
 
 ; hint #25 ; str x30, [sp, #-16]! ; bl g
 ; CHECK-LABEL: HBNG_sign_a_annot:

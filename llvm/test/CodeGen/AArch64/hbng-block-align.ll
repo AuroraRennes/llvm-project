@@ -1,7 +1,7 @@
 ; The padding before an aligned block (here a loop header) is not part of the
 ; block: its label follows the alignment, at the address a branch lands on,
 ; so that the block's first group is its first instruction.
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -O2 -align-loops=16 < %s | FileCheck %s
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-annot-format=text -O2 -align-loops=16 < %s | FileCheck %s
 
 ; CHECK-LABEL: HBNG_loop:
 ; CHECK-NEXT:    mov x8, xzr

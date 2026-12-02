@@ -1,6 +1,6 @@
 ; A named register read (llvm.read_volatile_register of x20 or d5, as for
 ; MSVC's __getReg/__getRegFp): the mov or fmov it becomes, from that register.
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -O2 < %s | FileCheck %s
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-annot-format=text -O2 < %s | FileCheck %s
 
 ; mov x0, x20
 ; CHECK-LABEL: HBNG_read_x20_annot:

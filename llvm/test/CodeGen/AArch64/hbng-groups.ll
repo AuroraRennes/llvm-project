@@ -3,8 +3,8 @@
 ; falls through into the next. A pseudo expanded at emission has one group per
 ; instruction it becomes. A line that leaves every tag as it was (X9 <- X9 for
 ; an and with an immediate, V0[0:15] <- V0[0:15] per 1) is left out.
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -O2 -aarch64-min-jump-table-entries=4 < %s | FileCheck %s
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -O2 -aarch64-min-jump-table-entries=4 < %s | FileCheck %s --check-prefix=ASM
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-annot-format=text -O2 -aarch64-min-jump-table-entries=4 < %s | FileCheck %s
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-annot-format=text -O2 -aarch64-min-jump-table-entries=4 < %s | FileCheck %s --check-prefix=ASM
 
 ; The load block falls through into the return.
 ; ASM-LABEL:   HBNG_fall_n_1:

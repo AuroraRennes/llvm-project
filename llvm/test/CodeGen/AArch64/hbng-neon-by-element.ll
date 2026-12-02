@@ -4,7 +4,7 @@
 ; and the old lane for the accumulating forms; one line per lane. The scalar
 ; forms (sqdmull d0, s1, s2, sqdmlal d0, s1, v2.s[2]) read their elements half
 ; as wide, the bytes above the scalar cleared.
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -O2 < %s | FileCheck %s
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-annot-format=text -O2 < %s | FileCheck %s
 
 ; smull v0.4s, v0.4h, v1.h[1]
 ; CHECK-LABEL: HBNG_smull_lane_annot:

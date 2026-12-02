@@ -1,7 +1,7 @@
 # The zero register as a register offset adds nothing to the address, which is
 # the base alone: only the base is sent.
-# RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -start-before=hbng-send-stm %s -o - | FileCheck %s --check-prefixes=CHECK,X18
-# RUN: llc -mtriple=aarch64-linux-musl -hbng -hbng-prera-sends -start-before=hbng-prera-sends-insert %s -o - | FileCheck %s --check-prefixes=CHECK,PRERA
+# RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-annot-format=text -start-before=hbng-send-stm %s -o - | FileCheck %s --check-prefixes=CHECK,X18
+# RUN: llc -mtriple=aarch64-linux-musl -hbng -hbng-prera-sends -hbng-annot-format=text -start-before=hbng-prera-sends-insert %s -o - | FileCheck %s --check-prefixes=CHECK,PRERA
 
 # CHECK-LABEL: HBNG_zero_index:
 # X18-NEXT:    str x0, [x18]

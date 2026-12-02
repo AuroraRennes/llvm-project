@@ -5,8 +5,8 @@
 ;    of e bytes, s bytes apart;
 ;  - ld1r-ld4r: "step 0 times n", one element replicated n times;
 ;  - one lane: V<n>[lo:hi] for the lane, the other bytes kept.
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -O2 < %s | FileCheck %s
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -O2 < %s | FileCheck %s --check-prefix=ASM
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-annot-format=text -O2 < %s | FileCheck %s
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-annot-format=text -O2 < %s | FileCheck %s --check-prefix=ASM
 
 ; The sends: the base once per register of the list, before the access.
 ; ASM-LABEL: ld1q:

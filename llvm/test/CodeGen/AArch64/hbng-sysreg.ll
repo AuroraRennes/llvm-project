@@ -3,7 +3,7 @@
 ; writes nothing (NZCV saved across a call and restored: the flags carry no
 ; tag; msr daifset/daifclr: interrupts masked or unmasked), and a barrier
 ; moves no data.
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -O2 < %s | FileCheck %s
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-annot-format=text -O2 < %s | FileCheck %s
 
 ; CHECK-LABEL: HBNG_tp_annot:
 ; CHECK-NEXT:  .ascii "@0\n"

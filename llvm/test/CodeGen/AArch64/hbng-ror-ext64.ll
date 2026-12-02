@@ -1,7 +1,7 @@
 ; Register rotates (ror w, ror x: the value and the amount) and the 64-bit
 ; extended-register compare against sp of a probed dynamic alloca
 ; (cmp sp, x0: flags only, nothing written).
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -O2 < %s | FileCheck %s
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-annot-format=text -O2 < %s | FileCheck %s
 
 ; ror w0, w0, w1
 ; CHECK-LABEL: HBNG_rotr_w_annot:

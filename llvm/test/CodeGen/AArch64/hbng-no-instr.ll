@@ -2,8 +2,8 @@
 ; labels, no annotations, no block table entries, but its own block labels are
 ; still emitted, so its branches resolve, and its code is declared untracked
 ; in .hbngskip. The other functions are unaffected.
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -O2 < %s | FileCheck %s
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -O2 -filetype=obj < %s -o /dev/null
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-annot-format=text -O2 < %s | FileCheck %s
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-annot-format=text -O2 -filetype=obj < %s -o /dev/null
 
 ; CHECK-LABEL: start_c:
 ; CHECK-NOT:   HBNG_start_c

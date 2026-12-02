@@ -4,7 +4,7 @@
 ; written "per <element bytes>". A destination read by the instruction (mls,
 ; usra, fmla) is a source. A by-element operand is its lane, V<n>[lo:hi], used
 ; for every element: one line per element. A scalar register is one element.
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -O2 < %s | FileCheck %s
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-annot-format=text -O2 < %s | FileCheck %s
 
 ; add v0.4s, v1.4s, v0.4s
 ; CHECK-LABEL: HBNG_add4_annot:

@@ -4,7 +4,7 @@
 ; the old byte k, one line per byte. Bitwise selects:
 ; byte k from byte k of the two data operands ("per 1"), the mask under
 ; "excl" (bsl selects with its destination, bit/bif with their third operand).
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -O2 < %s | FileCheck %s
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-annot-format=text -O2 < %s | FileCheck %s
 
 ; tbl v0.16b, { v0.16b }, v1.16b
 ; CHECK-LABEL: HBNG_tbl1_annot:

@@ -2,7 +2,7 @@
 ; root): every byte of the result from every byte of the source scalar, the
 ; bytes above it cleared. The fixed-point conversions (a number of fraction
 ; bits) are annotated as the integer ones.
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -O2 < %s | FileCheck %s
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-annot-format=text -O2 < %s | FileCheck %s
 
 ; frintp d0, d0
 ; CHECK-LABEL: HBNG_ceil_annot:

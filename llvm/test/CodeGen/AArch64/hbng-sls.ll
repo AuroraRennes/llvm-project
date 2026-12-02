@@ -1,6 +1,6 @@
 ; -mharden-sls: the speculation barrier after a ret or br (dsb sy, isb), never
 ; executed, one empty group per instruction in the block after the branch.
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18,+harden-sls-retbr -hbng -O2 < %s | FileCheck %s
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18,+harden-sls-retbr -hbng -hbng-annot-format=text -O2 < %s | FileCheck %s
 
 ; add x0, x0, x1
 ; CHECK-LABEL: HBNG_ret_hardened_annot:

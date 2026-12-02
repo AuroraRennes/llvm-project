@@ -6,7 +6,7 @@
 ; destination.
 ; Reductions, and the scalar pairwise forms: the union of every byte read into
 ; every byte written, then the bytes above the scalar cleared.
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -O2 < %s | FileCheck %s
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-annot-format=text -O2 < %s | FileCheck %s
 
 ; addp v0.4s, v0.4s, v1.4s
 ; CHECK-LABEL: HBNG_addp_annot:

@@ -4,7 +4,7 @@
 ; nothing), and an unsupported line naming every other instruction instead of
 ; dropping it.
 ; Comments, labels and directives are not instructions.
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -O2 < %s | FileCheck %s
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-annot-format=text -O2 < %s | FileCheck %s
 
 ; CHECK-LABEL: HBNG_barrier_annot:
 ; CHECK-NEXT:  .ascii "@0\n"

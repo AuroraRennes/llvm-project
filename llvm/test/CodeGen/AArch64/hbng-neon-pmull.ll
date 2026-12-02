@@ -1,7 +1,7 @@
 ; The polynomial multiplies (pmull, pmull2) widen as umull does: output lane i,
 ; twice as wide, from element i of both sources ("per <e>:<2e>"), the "2" forms
 ; from their upper half. The 64-bit forms (.1q, +aes) give one lane of 16 bytes.
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18,+aes -hbng -O2 < %s | FileCheck %s
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18,+aes -hbng -hbng-annot-format=text -O2 < %s | FileCheck %s
 
 ; pmull v0.8h, v0.8b, v1.8b
 ; CHECK-LABEL: HBNG_pmull8_annot:

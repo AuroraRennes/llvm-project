@@ -1,4 +1,4 @@
-# RUN: llc -mtriple=aarch64-linux-musl -hbng -hbng-prera-sends -start-before=hbng-check-sends %s -o - | FileCheck %s
+# RUN: llc -mtriple=aarch64-linux-musl -hbng -hbng-prera-sends -hbng-annot-format=text -start-before=hbng-check-sends %s -o - | FileCheck %s
 
 # A register offset allocated to x29 is FP's value, which the annotations
 # track: the access pairs with no send of it, so the send before it is

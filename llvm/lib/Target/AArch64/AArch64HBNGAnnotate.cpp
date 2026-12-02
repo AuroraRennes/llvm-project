@@ -52,9 +52,9 @@ static cl::opt<std::string> SerializeReport(
              "process in this directory"));
 
 static cl::opt<std::string> AnnotFormat(
-    "hbng-annot-format", cl::Hidden, cl::init("text"),
-    cl::desc("The annotations' format: text, or binary (the coprocessor's "
-             "words)"));
+    "hbng-annot-format", cl::Hidden, cl::init("binary"),
+    cl::desc("The annotations' format: binary (the coprocessor's words), or "
+             "text"));
 
 static cl::opt<bool> SerializeVerify(
     "hbng-serialize-verify", cl::Hidden, cl::init(false),

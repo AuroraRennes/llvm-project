@@ -4,9 +4,9 @@
 ; S1, ... instead of the registers; "END" closes the block. A new form
 ; starts where the aliasing of two addresses is undecided, and an opaque
 ; instruction (svc) stands alone.
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-block-forms -O2 < %s | FileCheck %s
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -O2 < %s | FileCheck %s --check-prefix=OFF
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-block-forms -O2 < %s | FileCheck %s --check-prefix=TBL
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-block-forms -hbng-annot-format=text -O2 < %s | FileCheck %s
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-annot-format=text -O2 < %s | FileCheck %s --check-prefix=OFF
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-block-forms -hbng-annot-format=text -O2 < %s | FileCheck %s --check-prefix=TBL
 
 @g = global [4 x i64] zeroinitializer, align 8
 

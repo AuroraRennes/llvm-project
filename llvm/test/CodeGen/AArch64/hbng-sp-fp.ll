@@ -3,7 +3,7 @@
 ; write of SP from another register sends its sources before it (SP itself
 ; cannot be stored to the STM), and any other write of FP sends the new value
 ; right after the instruction. A call preserves both: no send after it.
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -O2 < %s | FileCheck %s
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-annot-format=text -O2 < %s | FileCheck %s
 
 ; Alloca: SP is set from a computed register, sent before the move; the
 ; epilogue's "mov sp, x29" is computed from FP; the reload of x29 is sent

@@ -2,8 +2,8 @@
 ; registers, and the STM sends carry the address registers those annotations
 ; refer to (the base unless it is SP, then the register offset; once per data
 ; register).
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -O2 < %s | FileCheck %s --check-prefix=SEND
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -O2 < %s | FileCheck %s --check-prefix=ANNOT
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-annot-format=text -O2 < %s | FileCheck %s --check-prefix=SEND
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-annot-format=text -O2 < %s | FileCheck %s --check-prefix=ANNOT
 
 ; Store-exclusive: the base is the last operand, each byte keeps its tag or
 ; takes the register's (the store may fail), the status register is written

@@ -1,8 +1,8 @@
 ; The HBNG passes run only with -hbng, and the sends store through x18, which
 ; must then be reserved (-ffixed-x18, +reserve-x18).
 ; RUN: llc -mtriple=aarch64-linux-musl -O2 < %s | FileCheck %s --check-prefix=OFF
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -O2 < %s | FileCheck %s --check-prefix=ON
-; RUN: not llc -mtriple=aarch64-linux-musl -hbng -O2 < %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=ERR
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-annot-format=text -O2 < %s | FileCheck %s --check-prefix=ON
+; RUN: not llc -mtriple=aarch64-linux-musl -hbng -hbng-annot-format=text -O2 < %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=ERR
 
 ; OFF-LABEL: load:
 ; OFF-NOT:     x18

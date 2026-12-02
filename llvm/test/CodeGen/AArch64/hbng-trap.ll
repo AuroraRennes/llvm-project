@@ -1,5 +1,5 @@
 ; Traps (brk, hlt): nothing written.
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -O2 < %s | FileCheck %s
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-annot-format=text -O2 < %s | FileCheck %s
 
 ; brk #0xf000 ; hlt #0
 ; CHECK-LABEL: HBNG_traps_annot:

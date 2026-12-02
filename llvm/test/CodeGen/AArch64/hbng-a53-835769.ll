@@ -1,6 +1,6 @@
 ; The Cortex-A53 erratum 835769 workaround puts a nop between a load and a
 ; 64-bit multiply-accumulate: an empty group, as for any hint.
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18,+fix-cortex-a53-835769 -hbng -O2 < %s | FileCheck %s
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18,+fix-cortex-a53-835769 -hbng -hbng-annot-format=text -O2 < %s | FileCheck %s
 
 ; str x2, [x18] ; ldr x8, [x2] ; nop ; madd x0, x8, x1, x0
 ; CHECK-LABEL: HBNG_load_madd_annot:

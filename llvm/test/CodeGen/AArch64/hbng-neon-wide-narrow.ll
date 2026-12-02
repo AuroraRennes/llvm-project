@@ -8,7 +8,7 @@
 ; The wide forms (saddw) add a source as wide as the result, and the
 ; accumulating ones (umlal) the old destination, lane by lane: one line per
 ; lane.
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -O2 < %s | FileCheck %s
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-annot-format=text -O2 < %s | FileCheck %s
 
 ; ushll v0.4s, v0.4h, #3
 ; CHECK-LABEL: HBNG_ushll_annot:

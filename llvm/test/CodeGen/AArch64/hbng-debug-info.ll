@@ -1,6 +1,6 @@
 ; Debug-info pseudo-instructions (DBG_VALUE, DBG_LABEL, ...) emit no code and
 ; annotate nothing: a -g build gives the same annotations as without -g.
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -O0 < %s | FileCheck %s
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-annot-format=text -O0 < %s | FileCheck %s
 
 ; CHECK-LABEL: HBNG_label_annot:
 ; CHECK-NOT:   Unsupported

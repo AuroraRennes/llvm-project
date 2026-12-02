@@ -1,7 +1,7 @@
 ; AES and SHA (+aes, +sha2): every byte written from every byte read, the old
 ; destination included when it is a source (aese, aesd, sha1c, sha1su0,
 ; sha256h, sha256su0, etc.; not aesmc, aesimc, sha1h).
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18,+aes,+sha2 -hbng -O2 < %s | FileCheck %s
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18,+aes,+sha2 -hbng -hbng-annot-format=text -O2 < %s | FileCheck %s
 
 ; aese v0.16b, v1.16b
 ; CHECK-LABEL: HBNG_aese_annot:

@@ -2,7 +2,7 @@
 ; "[V0[3:15] V1[0:2]]" sets byte k of the destination from the k-th byte
 ; listed (V1[3:0] lists bytes 3, 2, 1, 0). The maps below follow the
 ; definitions of zip, uzp, trn, ext, rev and dup (element).
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -O2 < %s | FileCheck %s
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-annot-format=text -O2 < %s | FileCheck %s
 
 ; zip1 v0.16b, v0.16b, v1.16b
 ; CHECK-LABEL: HBNG_zip1_annot:

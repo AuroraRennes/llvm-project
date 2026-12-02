@@ -3,7 +3,7 @@
 ; take byte k from byte k of their two data operands, the mask under "excl":
 ; BSL's mask is Vd, BIT/BIF's is Vm, with Vd's old bytes as one of the data
 ; operands.
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -O2 < %s | FileCheck %s
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-annot-format=text -O2 < %s | FileCheck %s
 
 ; CHECK-LABEL: HBNG_ins_gpr32_annot:
 ; CHECK-NEXT:  .ascii "@0\n"

@@ -3,7 +3,7 @@
 # x | ~x and x ^ ~x all ones, x - x - !C is 0 or -1. Its destination is
 # cleared. A shift of 0 (even a rotation) is no shift; any other shift, an
 # extension, or two different registers are a flow.
-# RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -start-before=hbng-send-stm %s -o - | FileCheck %s
+# RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-annot-format=text -start-before=hbng-send-stm %s -o - | FileCheck %s
 
 # CHECK-LABEL: HBNG_cancelling_annot:
 # CHECK-NEXT:  .ascii "@0\n"

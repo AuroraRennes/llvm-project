@@ -1,5 +1,5 @@
 ; A prefetch moves no data: no line.
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -O2 < %s | FileCheck %s
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-annot-format=text -O2 < %s | FileCheck %s
 
 ; prfm pldl1keep, [x0]
 ; CHECK-LABEL: HBNG_prefetch_annot:

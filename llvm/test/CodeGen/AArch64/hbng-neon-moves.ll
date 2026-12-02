@@ -5,7 +5,7 @@
 ; written (dup). A V register copied to a V register moves byte for byte
 ; ("per 1"). Scalar and 64-bit destinations clear the bytes above, on
 ; their own line. An immediate move is a clear.
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -O2 < %s | FileCheck %s
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-annot-format=text -O2 < %s | FileCheck %s
 
 ; mov v0.s[2], w0
 ; CHECK-LABEL: HBNG_insgpr_annot:

@@ -2,9 +2,9 @@
 ; there may clear the exclusive monitor, so the store-exclusive could fail on
 ; every retry. The load-exclusive's send stays before it, the store-exclusive's
 ; goes right after it.
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18,-lse -hbng -O2 < %s | FileCheck %s
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18,-lse -hbng -O0 < %s | FileCheck %s
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18,-lse -hbng -O2 < %s | FileCheck %s --check-prefix=ANNOT
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18,-lse -hbng -hbng-annot-format=text -O2 < %s | FileCheck %s
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18,-lse -hbng -hbng-annot-format=text -O0 < %s | FileCheck %s
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18,-lse -hbng -hbng-annot-format=text -O2 < %s | FileCheck %s --check-prefix=ANNOT
 
 ; CHECK-LABEL: fetch_add:
 ; CHECK:       ldaxr {{[wx][0-9]+}}, {{\[}}[[B:x[0-9]+]]{{\]}}

@@ -1,7 +1,7 @@
 ; The saturating adds of a source of the other signedness (suqadd, usqadd) add
 ; it into the destination: lane i from lane i of the old destination and of the
 ; source, vector and scalar forms.
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -O2 < %s | FileCheck %s
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-annot-format=text -O2 < %s | FileCheck %s
 
 ; suqadd v0.4s, v1.4s
 ; CHECK-LABEL: HBNG_suqadd_annot:

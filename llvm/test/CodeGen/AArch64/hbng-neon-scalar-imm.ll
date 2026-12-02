@@ -4,7 +4,7 @@
 ; destination when they accumulate or insert: ssra, sli); the saturating
 ; narrowing shifts write a scalar half as wide ("per 8:4"). The bytes above the
 ; scalar are cleared.
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -O2 < %s | FileCheck %s
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-annot-format=text -O2 < %s | FileCheck %s
 
 ; shl d0, d0, #3
 ; CHECK-LABEL: HBNG_shld_annot:

@@ -3,10 +3,10 @@
 ; allocation checks that every value an annotation refers to pairs with a
 ; send (nearest preceding send of the register in the block, not written in
 ; between) and adds the missing ones (fallbacks).
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=-lse -hbng -hbng-prera-sends -O2 -verify-machineinstrs < %s | FileCheck %s
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=-lse -hbng -hbng-prera-sends -O2 < %s | FileCheck %s --check-prefix=ANNOT
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=-lse -hbng -hbng-prera-sends -O0 < %s | FileCheck %s --check-prefix=O0
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=-lse -hbng -hbng-prera-sends -hbng-prera-report -O2 -o /dev/null < %s 2>&1 | FileCheck %s --check-prefix=REPORT
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=-lse -hbng -hbng-prera-sends -hbng-annot-format=text -O2 -verify-machineinstrs < %s | FileCheck %s
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=-lse -hbng -hbng-prera-sends -hbng-annot-format=text -O2 < %s | FileCheck %s --check-prefix=ANNOT
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=-lse -hbng -hbng-prera-sends -hbng-annot-format=text -O0 < %s | FileCheck %s --check-prefix=O0
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=-lse -hbng -hbng-prera-sends -hbng-prera-report -hbng-annot-format=text -O2 -o /dev/null < %s 2>&1 | FileCheck %s --check-prefix=REPORT
 
 ; One load: the page once, then the base, before the load.
 ; CHECK-LABEL: load:

@@ -1,5 +1,5 @@
 ; CRC32 and CRC32C: the new checksum from the old one and the data, a union.
-; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18,+crc -hbng -O2 < %s | FileCheck %s
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18,+crc -hbng -hbng-annot-format=text -O2 < %s | FileCheck %s
 
 ; crc32b w0, w0, w1
 ; CHECK-LABEL: HBNG_crc32b_annot:
