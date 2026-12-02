@@ -2,7 +2,7 @@
 ## llvm-hbng-postlink with binary annotations: the objects' .hbngfmt bytes give
 ## .hbnginfo's format and are removed; each block's words lie in .hbngannot,
 ## and its forms in .hbngforms start at its first instruction and word and go
-## forward.
+## forward. A block with no words may point at the end of .hbngannot.
 
 # RUN: echo 'SECTIONS { . = 0x10000; .text : { *(.text) } . = 0x20000; \
 # RUN:   .hbngannot : { *(.hbngannot) } .hbngbbt : { *(.hbngbbt) } }' > %t.lds
@@ -122,7 +122,7 @@ fa:
 .else
 
 ## f: mov x1, #0 (one word) then ret, one form each; g: ldr x0, [x1] and ret,
-## the two in one form of two words (send, then the load).
+## the two in one form of two words (send, then the load); h: ret, no words.
 .text
 .globl _start
 .type _start,%function
@@ -134,6 +134,9 @@ f:
 .type g,%function
 g:
   ldr x0, [x1]
+  ret
+.type h,%function
+h:
   ret
 
 .section .hbngannot,"a",@progbits
@@ -149,6 +152,7 @@ ga:
   .word 0x00000000      // X0 <- X0 | X0
 .endif
 .endif
+ha:
 
 .section .hbngfmt,"",@progbits
   .byte 1
@@ -159,6 +163,8 @@ ga:
 .else
   entry g, ga, 2, 1, 2, 0
 .endif
+  entry h, ha, 1, 1, 0
+  forms h, 0,0
 .ifdef BACKWARD
   forms f, 1,0, 0,1
 .else

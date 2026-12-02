@@ -381,7 +381,10 @@ Error PostLink::run(SmallVectorImpl<char> &Table,
     if (E.NumSends > hbng::MaxBlockSends)
       error("block at " + where(E.Addr) + " has " + Twine(E.NumSends) +
             " sends, more than " + Twine(hbng::MaxBlockSends));
-    if (E.Annot < Annot->Start || E.Annot >= Annot->End)
+    // A block with no words may point at the end of the binary words.
+    bool AtEnd = Format == hbng::AnnotFormat::Binary && E.NumWords == 0 &&
+                 E.Annot == Annot->End;
+    if (E.Annot < Annot->Start || (E.Annot >= Annot->End && !AtEnd))
       error("block at " + where(E.Addr) + ": annotations at " + hex(E.Annot) +
             " outside " + hbng::AnnotSection);
   }
