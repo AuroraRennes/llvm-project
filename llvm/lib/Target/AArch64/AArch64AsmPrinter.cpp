@@ -369,6 +369,7 @@ private:
   MCSymbol *hbngSymbol(const MachineOperand &MO);
   void emitFunctionBodyStart() override;
   void emitBasicBlockStart(const MachineBasicBlock &MBB) override;
+  void emitBasicBlockEnd(const MachineBasicBlock &MBB) override;
 
   MCSymbol *GetCPISymbol(unsigned CPID) const override;
   void emitEndOfAsmFile(Module &M) override;
@@ -1350,6 +1351,20 @@ void AArch64AsmPrinter::emitBasicBlockStart(const MachineBasicBlock &MBB) {
     OutStreamer->emitLabel(FI->BBAnnotationInfos[FI->BBTIndex].BBSymbol);
     ++FI->BBTIndex;
   }
+}
+
+void AArch64AsmPrinter::emitBasicBlockEnd(const MachineBasicBlock &MBB) {
+  // HBNG: a block with no successor whose last instruction does not stop it (a
+  // call that does not return, a trap) would continue into whatever code comes
+  // next, which may have no entry. A udf, outside the block's entry, ends it:
+  // what is reached after it would trap, as the post-link check expects.
+  auto *FI = MF->getInfo<AArch64FunctionInfo>();
+  if (!FI->BBAnnotationInfos.empty() && MBB.succ_empty()) {
+    auto Last = MBB.getLastNonDebugInstr();
+    if (Last != MBB.end() && !Last->isBarrier() && !Last->isReturn())
+      EmitToStreamer(*OutStreamer, MCInstBuilder(AArch64::UDF).addImm(0));
+  }
+  AsmPrinter::emitBasicBlockEnd(MBB);
 }
 
 
