@@ -118,6 +118,7 @@ STATISTIC(NumSendsHoisted, "Sends moved up to pair with the previous send");
 STATISTIC(NumFinalSentRegs, "Registers sent in the final code");
 STATISTIC(NumFinalPages, "Channel page adrps in the final code");
 STATISTIC(NumSendSplits, "Blocks ended before the sends that overflow them");
+STATISTIC(NumPagesRemoved, "Channel page adrps nothing reads, removed");
 
 namespace {
 
@@ -813,12 +814,51 @@ void AArch64HBNGCheckSends::checkBlock(MachineBasicBlock &MBB) {
       ++NumSendsRemoved;
     }
 
+  // The channel pages loaded again into a register that still holds it, and
+  // those nothing reads any more: loaded for sends just removed (a block
+  // checked again after a split gets its fallbacks anew).
+  SmallVector<std::pair<Register, MachineInstr *>, 4> Holds; // page, its adrp
+  for (MachineInstr &MI : make_early_inc_range(MBB)) {
+    if (isChannelPage(MI)) {
+      Register R = MI.getOperand(0).getReg();
+      auto Held = llvm::find_if(Holds, [&](auto &H) { return H.first == R; });
+      if (Held != Holds.end()) {
+        MachineInstr *Prev = Held->second;
+        // Its reads in between may have killed it.
+        for (auto I = std::next(Prev->getIterator()); I != MI.getIterator(); ++I)
+          for (MachineOperand &MO : I->operands())
+            if (MO.isReg() && MO.isUse() && MO.getReg() == R)
+              MO.setIsKill(false);
+        MI.eraseFromParent();
+        ++NumPagesRemoved;
+        continue;
+      }
+      Holds.push_back({R, &MI});
+      continue;
+    }
+    llvm::erase_if(Holds,
+                   [&](auto &H) { return MI.modifiesRegister(H.first, TRI); });
+  }
+  LivePhysRegs Live(*TRI);
+  Live.addLiveOuts(MBB);
+  for (MachineInstr &MI : make_early_inc_range(reverse(MBB))) {
+    if (isChannelPage(MI) && Live.available(*MRI, MI.getOperand(0).getReg())) {
+      MI.eraseFromParent();
+      ++NumPagesRemoved;
+      continue;
+    }
+    Live.stepBackward(MI);
+  }
+
   formPairs(MBB);
 }
 
 // Where an annotation block of MBB with more than MaxBlockSends sends ends:
-// before the run of sends that overflows it (and a store-exclusive they
-// follow), so that an access keeps its sends. Null when none overflows.
+// before the run of sends that overflows it, with the channel pages loaded for
+// them, and before the instruction they follow when they are its own (a
+// store-exclusive's, or a fallback after a write of FP): the check inserts
+// those right after it again, so they stay on the new block's side. Null when
+// none overflows.
 MachineInstr *AArch64HBNGCheckSends::overfull(MachineBasicBlock &MBB) const {
   unsigned Count = 0;
   MachineInstr *Start = nullptr; // the annotation block's first instruction
@@ -830,9 +870,11 @@ MachineInstr *AArch64HBNGCheckSends::overfull(MachineBasicBlock &MBB) const {
       if (Count > hbng::MaxBlockSends) {
         MachineBasicBlock::iterator I = MI.getIterator();
         while (&*I != Start && (isHBNGSendPseudo(*std::prev(I)) ||
+                                isChannelPage(*std::prev(I)) ||
                                 std::prev(I)->isDebugInstr()))
           --I;
-        if (&*I != Start && isExclusiveAccess(std::prev(I)->getOpcode()))
+        if (&*I != Start && (isExclusiveAccess(std::prev(I)->getOpcode()) ||
+                             isHBNGFPSentAfter(*std::prev(I), TRI)))
           --I;
         return &*I != Start ? &*I : &MI;
       }

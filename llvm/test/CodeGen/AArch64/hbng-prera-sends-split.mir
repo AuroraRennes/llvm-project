@@ -1,0 +1,71 @@
+# RUN: llc -mtriple=aarch64-linux-musl -hbng -hbng-prera-sends -run-pass=hbng-check-sends -verify-machineinstrs -o - %s | FileCheck %s
+
+# More writes of FP than a block may send (32): each is sent right after it, so
+# the block is split once, before the write whose send overflows it (not
+# between the write and its send, where the check would put the send back on
+# the full side), and the channel page is loaded once: the loads for the sends
+# the check removed while splitting are gone.
+# CHECK-LABEL: name: fp_writes
+# CHECK:       $w29 = ADDWrs $w1, $w2, 0
+# CHECK-NEXT:  $x9 = ADRP target-flags(aarch64-page) &__hbng_chan
+# CHECK-NEXT:  HBNG_SEND $x9, $fp
+# CHECK-NOT:   ADRP
+# CHECK-NOT:   HBNG_ATOM_LABEL
+# CHECK:       $w29 = ADDWrs $w1, $w2, 31
+# CHECK-NEXT:  HBNG_SEND $x9, $fp
+# CHECK-NEXT:  HBNG_ATOM_LABEL
+# CHECK-NEXT:  $w29 = ADDWrs $w1, $w2, 32
+# CHECK-NEXT:  HBNG_SEND $x9, $fp
+# CHECK-NOT:   ADRP
+# CHECK-NOT:   HBNG_ATOM_LABEL
+# CHECK:       $w29 = ADDWrs $w1, $w2, 39
+# CHECK-NEXT:  HBNG_SEND $x9, $fp
+# CHECK-NEXT:  RET
+---
+name: fp_writes
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $w1, $w2, $lr
+    $w29 = ADDWrs $w1, $w2, 0
+    $w29 = ADDWrs $w1, $w2, 1
+    $w29 = ADDWrs $w1, $w2, 2
+    $w29 = ADDWrs $w1, $w2, 3
+    $w29 = ADDWrs $w1, $w2, 4
+    $w29 = ADDWrs $w1, $w2, 5
+    $w29 = ADDWrs $w1, $w2, 6
+    $w29 = ADDWrs $w1, $w2, 7
+    $w29 = ADDWrs $w1, $w2, 8
+    $w29 = ADDWrs $w1, $w2, 9
+    $w29 = ADDWrs $w1, $w2, 10
+    $w29 = ADDWrs $w1, $w2, 11
+    $w29 = ADDWrs $w1, $w2, 12
+    $w29 = ADDWrs $w1, $w2, 13
+    $w29 = ADDWrs $w1, $w2, 14
+    $w29 = ADDWrs $w1, $w2, 15
+    $w29 = ADDWrs $w1, $w2, 16
+    $w29 = ADDWrs $w1, $w2, 17
+    $w29 = ADDWrs $w1, $w2, 18
+    $w29 = ADDWrs $w1, $w2, 19
+    $w29 = ADDWrs $w1, $w2, 20
+    $w29 = ADDWrs $w1, $w2, 21
+    $w29 = ADDWrs $w1, $w2, 22
+    $w29 = ADDWrs $w1, $w2, 23
+    $w29 = ADDWrs $w1, $w2, 24
+    $w29 = ADDWrs $w1, $w2, 25
+    $w29 = ADDWrs $w1, $w2, 26
+    $w29 = ADDWrs $w1, $w2, 27
+    $w29 = ADDWrs $w1, $w2, 28
+    $w29 = ADDWrs $w1, $w2, 29
+    $w29 = ADDWrs $w1, $w2, 30
+    $w29 = ADDWrs $w1, $w2, 31
+    $w29 = ADDWrs $w1, $w2, 32
+    $w29 = ADDWrs $w1, $w2, 33
+    $w29 = ADDWrs $w1, $w2, 34
+    $w29 = ADDWrs $w1, $w2, 35
+    $w29 = ADDWrs $w1, $w2, 36
+    $w29 = ADDWrs $w1, $w2, 37
+    $w29 = ADDWrs $w1, $w2, 38
+    $w29 = ADDWrs $w1, $w2, 39
+    RET undef $lr
+...
