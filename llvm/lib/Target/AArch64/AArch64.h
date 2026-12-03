@@ -87,6 +87,8 @@ FunctionPass *createAArch64HBNGSendToSTMPass();
 // their check and fallbacks after it
 FunctionPass *createAArch64HBNGPreRASendsPass();
 FunctionPass *createAArch64HBNGCheckSendsPass();
+// HBNG: whether -hbng is on, for the parts of the target outside its passes
+bool isAArch64HBNGEnabled();
 Pass *createSVEShuffleOptsPass();
 InstructionSelector *
 createAArch64InstructionSelector(const AArch64TargetMachine &,

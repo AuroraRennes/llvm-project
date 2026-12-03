@@ -244,6 +244,8 @@ static cl::opt<bool>
                         "and block table"),
                cl::init(false), cl::Hidden);
 
+bool llvm::isAArch64HBNGEnabled() { return EnableHBNG; }
+
 // HBNG prototype: decide the sends before register allocation, as pseudos
 // storing to the page of __hbng_chan (no reserved register). The pass after
 // register allocation then checks them and adds the sends that only exist

@@ -648,6 +648,13 @@ bool AArch64FrameLowering::isFPReserved(const MachineFunction &MF) const {
   if (TM.Options.FramePointerIsReserved(MF))
     return true;
 
+  // HBNG: the coprocessor follows FP as an address base, so FP must stay the
+  // frame pointer, never a scratch register: every other write of it would
+  // have to be sent. Reserved without a frame record, whatever the frontend's
+  // policy (-fomit-frame-pointer included).
+  if (isAArch64HBNGEnabled())
+    return true;
+
   return false;
 }
 
