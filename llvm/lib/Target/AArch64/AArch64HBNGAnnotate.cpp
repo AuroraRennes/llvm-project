@@ -841,6 +841,20 @@ AArch64HBNGAnnotate::genNeonAnnotation(MachineInstr &MI) {
     SmallVector<Register, 4> Rs = Srcs(1);
     if (!DB || !AllOf(Rs, DB))
       return Unsupported;
+    // (Vd, Vd tied, imm8, shift): each lane's bytes kept, but those the
+    // shifted immediate sets or clears entirely (0xff there), a constant.
+    if (NumOps == 4 && MI.getOperand(2).isImm() && MI.getOperand(3).isImm()) {
+      uint64_t Imm = uint64_t(MI.getOperand(2).getImm())
+                     << MI.getOperand(3).getImm();
+      SmallVector<std::optional<hbng::Loc>, 16> Map;
+      for (unsigned K = 0; K < DB; ++K)
+        if (((Imm >> 8 * (K % E)) & 0xff) == 0xff)
+          Map.push_back(std::nullopt);
+        else
+          Map.push_back(hbng::Loc::v(RdN, K));
+      writeRegMap(T, Rd, Map);
+      return T;
+    }
     SmallVector<hbng::LocList, 4> G = Groups(Rs);
     writeRegPer(T, Rd, Views(G), 1, 1);
     return T;
