@@ -17,12 +17,12 @@
 # CHECK:      Hex dump of section '.hbngannot':
 # CHECK-NEXT: 0x00020000 00f07d01 00600020 00000000
 # CHECK:      Hex dump of section '.hbngbbt':
-# CHECK-NEXT: 0x0002000c 00000100 00000200 02800000 01000000
-# CHECK-NEXT: 0x0002001c 08000100 04000200 02800100 02000000
-# CHECK-NEXT: 0x0002002c 10000100 0c000200 01800000 00000000
-## Version 2, binary annotations.
+# CHECK-NEXT: 0x0002000c 00000100 00000200 02800000 08000100
+# CHECK-NEXT: 0x0002001c 04000200 02800100 00000000 10000100
+# CHECK-NEXT: 0x0002002c 0c000200 01800000
+## Version 3, binary annotations.
 # CHECK:      Hex dump of section '.hbnginfo':
-# CHECK-NEXT: 0x00000000 02000100
+# CHECK-NEXT: 0x00000000 03000100
 # SECTIONS-NOT: .hbngfmt
 # SECTIONS:     .hbngforms
 # SECTIONS-NOT: .hbngfmt
@@ -32,17 +32,6 @@
 # RUN: ld.lld -T %t.lds %t.o %t.text.o -o %t.mixed
 # RUN: not llvm-hbng-postlink %t.mixed -o /dev/null 2>&1 | FileCheck %s --check-prefix=MIXED
 # MIXED: error: {{.*}}: objects with text and binary annotations
-
-## A word count with text annotations.
-# RUN: ld.lld -T %t.lds %t.text.o -o %t.textwords
-# RUN: not llvm-hbng-postlink %t.textwords -o /dev/null 2>&1 | FileCheck %s --check-prefix=TEXTWORDS
-# TEXTWORDS: error: {{.*}}: block at 0x00010000 (f) has a word count with text annotations
-
-## A word count other than the block's words.
-# RUN: llvm-mc -filetype=obj -triple=aarch64 --defsym WORDCOUNT=1 %s -o %t.wordcount.o
-# RUN: ld.lld -T %t.lds %t.wordcount.o -o %t.wordcount
-# RUN: not llvm-hbng-postlink %t.wordcount -o /dev/null 2>&1 | FileCheck %s --check-prefix=WORDCOUNT
-# WORDCOUNT: error: {{.*}}: block at 0x00010008 (g): a word count of 3, 2 words before the next entry's
 
 ## A block with no words past the end of .hbngannot, and words not whole.
 # RUN: llvm-mc -filetype=obj -triple=aarch64 --defsym OUTSIDE=1 %s -o %t.outside.o
@@ -87,7 +76,7 @@
 # RUN: not llvm-hbng-postlink %t.manysends -o /dev/null 2>&1 | FileCheck %s --check-prefix=MANYSENDS
 # MANYSENDS: error: {{.*}}: block at 0x00010008 (g) has 33 sends, more than 32
 
-.macro entry block, annot, count, waypoint, words, sends:vararg
+.macro entry block, annot, count, waypoint, sends:vararg
   .pushsection .hbngbbt,"a",@progbits
   .balign 4
   .word \block
@@ -100,7 +89,6 @@
   .endif
   .endr
   .hword .Lnsends
-  .hword \words
   .irp s, \sends
   .ifnb \s
   .hword \s
@@ -136,7 +124,7 @@ f:
 .section .hbngannot,"a",@progbits
 fa:
   .ascii "@0\nX1 <- 0\n@4\nEND\n"
-  entry f, fa, 2, 1, 1
+  entry f, fa, 2, 1
 .section .hbngfmt,"",@progbits
   .byte 0
 .else
@@ -181,19 +169,15 @@ ha:
   .byte 1
 
 .ifdef MANYSENDS
-  entry g, ga, 2, 1, 2, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+  entry g, ga, 2, 1, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
 .else
-.ifdef WORDCOUNT
-  entry g, ga, 2, 1, 3, 0
-.else
-  entry g, ga, 2, 1, 2, 0
+  entry g, ga, 2, 1, 0
 .endif
-.endif
-  entry f, fa, 2, 1, 1
+  entry f, fa, 2, 1
 .ifdef OUTSIDE
-  entry h, ha + 4, 1, 1, 0
+  entry h, ha + 4, 1, 1
 .else
-  entry h, ha, 1, 1, 0
+  entry h, ha, 1, 1
 .endif
   forms h, 0,0
 .ifdef BACKWARD

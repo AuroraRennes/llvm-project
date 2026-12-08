@@ -2116,9 +2116,10 @@ bool AArch64HBNGAnnotate::runOnMachineFunction(MachineFunction &MF) {
         }
         Info.Words.insert(Info.Words.end(), S.Words.begin(), S.Words.end());
       }
+      // .hbngforms indexes the words and the instructions in 16 bits.
       if (Info.Words.size() > UINT16_MAX || Info.NumInstrs > UINT16_MAX)
         report_fatal_error("HBNG: block " + Block +
-                           " has too many words for the block table");
+                           " has too many words for .hbngforms");
     }
     Terms.clear();
     // Notify if the content has changed

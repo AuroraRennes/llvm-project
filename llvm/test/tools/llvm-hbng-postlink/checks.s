@@ -7,7 +7,7 @@
 # RUN:   .hbngannot : { *(.hbngannot) } .hbngbbt : { *(.hbngbbt) } }' > %t.lds
 
 ## A good table, written out of order, with text annotations in the same
-## order (no .hbngfmt: text, and a word count of 0).
+## order (no .hbngfmt: text).
 # RUN: llvm-mc -filetype=obj -triple=aarch64 %s -o %t.o
 # RUN: ld.lld -T %t.lds %t.o -o %t
 # RUN: llvm-hbng-postlink %t -o %t.out
@@ -32,19 +32,18 @@
 # CHECK-NEXT: 0x00020040 454e440a 40300a23 2073746f 700a454e END.@0.# stop.EN
 # CHECK-NEXT: 0x00020050 440a                                D.
 # CHECK:      Hex dump of section '.hbngbbt':
-# CHECK-NEXT: 0x00020054 0c000100 00000200 02000000 00000000
-# CHECK-NEXT: 0x00020064 1c000100 0b000200 03800000 00000000
-# CHECK-NEXT: 0x00020074 28000100 19000200 01800100 00000000
-# CHECK-NEXT: 0x00020084 2c000100 27000200 01800000 00000000
-# CHECK-NEXT: 0x00020094 34000100 39000200 01800000 00000000
-# CHECK-NEXT: 0x000200a4 38000100 44000200 01800000 00000000
+# CHECK-NEXT: 0x00020054 0c000100 00000200 02000000 1c000100
+# CHECK-NEXT: 0x00020064 0b000200 03800000 28000100 19000200
+# CHECK-NEXT: 0x00020074 01800100 00000000 2c000100 27000200
+# CHECK-NEXT: 0x00020084 01800000 34000100 39000200 01800000
+# CHECK-NEXT: 0x00020094 38000100 44000200 01800000
 # CHECK:      Hex dump of section '.hbngidx':
-# CHECK-NEXT: 0x00000000 0c000100 00000000 1c000100 10000000
-# CHECK-NEXT: 0x00000010 28000100 20000000 2c000100 30000000
-# CHECK-NEXT: 0x00000020 34000100 40000000 38000100 50000000
-## Version 2, text annotations.
+# CHECK-NEXT: 0x00000000 0c000100 00000000 1c000100 0c000000
+# CHECK-NEXT: 0x00000010 28000100 18000000 2c000100 28000000
+# CHECK-NEXT: 0x00000020 34000100 34000000 38000100 40000000
+## Version 3, text annotations.
 # CHECK:      Hex dump of section '.hbnginfo':
-# CHECK-NEXT: 0x00000000 02000000
+# CHECK-NEXT: 0x00000000 03000000
 
 # TWICE: error: {{.*}}: already has .hbngidx
 # OBJ:   error: {{.*}}: not a linked executable
@@ -117,7 +116,6 @@
   .endif
   .endr
   .hword .Lnsends
-  .hword 0
   .irp s, \sends
   .ifnb \s
   .hword \s

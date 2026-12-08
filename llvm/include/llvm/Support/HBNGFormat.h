@@ -18,15 +18,14 @@
 //                         block's last instruction is a waypoint (a branch,
 //                         call, return or isb)
 //   uint16_t NumSends;
-//   uint16_t NumWords;    the block's annotation words (0 with text)
 //   uint16_t SendIndex[NumSends];  the instruction of each send, in channel
 //                                  order (twice for an stp)
 //   padding to 4 bytes
 //
-// Each object writes its annotations in the order of its entries, so the
-// linked table and .hbngannot are in the same order, and a block's annotations
-// run from its AnnotAddr to the next entry's (the last one's to the end of
-// .hbngannot); the post-link step sorts both by block address.
+// A block's annotations run from its AnnotAddr to the next entry's, the last
+// one's to the end of .hbngannot. Each object writes its annotations in the
+// order of its entries, so the linked table and .hbngannot are in the same
+// order; the post-link step sorts both by block address.
 //
 // An index record: uint32_t BlockAddr; uint32_t EntryOffset (from the start of
 // the sorted .hbngbbt). Records are sorted by address.
@@ -58,7 +57,7 @@ namespace llvm {
 namespace hbng {
 
 /// Bumped with any change to the entry, the index or the annotations.
-constexpr uint16_t FormatVersion = 2;
+constexpr uint16_t FormatVersion = 3;
 
 enum class AnnotFormat : uint8_t { Text = 0, Binary = 1 };
 
@@ -71,13 +70,11 @@ constexpr const char *FormatSection = ".hbngfmt";
 constexpr const char *FormsSection = ".hbngforms";
 
 constexpr unsigned EntryAlign = 4;
-/// The fixed part of an entry: two addresses, the count, the send count and
-/// the word count.
-constexpr unsigned EntryHeaderSize = 14;
+/// The fixed part of an entry: two addresses, the count and the send count.
+constexpr unsigned EntryHeaderSize = 12;
 constexpr unsigned EntryAnnotOffset = 4;
 constexpr unsigned EntryCountOffset = 8;
 constexpr unsigned EntryNumSendsOffset = 10;
-constexpr unsigned EntryNumWordsOffset = 12;
 constexpr unsigned SendIndexSize = 2;
 constexpr uint16_t WaypointBit = 0x8000;
 constexpr unsigned MaxBlockInstrs = 0x7fff;

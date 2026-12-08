@@ -1,5 +1,5 @@
 ; Binary annotations: each block's words, the relocation of each LO12 word,
-; the word count in the block table and the form starts in .hbngforms. Every
+; the block table in the words' order and the form starts in .hbngforms. Every
 ; form's words are run and compared with the form (-hbng-serialize-verify).
 ; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-block-forms -hbng-annot-format=binary -hbng-serialize-verify -O2 < %s | FileCheck %s
 ; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-block-forms -hbng-annot-format=binary -O2 -filetype=obj < %s | llvm-readobj -r - | FileCheck %s --check-prefix=RELOC
@@ -119,18 +119,17 @@
 ; CHECK:       .word 0x60000000
 ; CHECK-NEXT:  .word 0xf4000006
 ;
-; The table: instruction count with the waypoint bit, sends, words, then
-; the instruction of each send.
+; The table: instruction count with the waypoint bit, sends, then the
+; instruction of each send; each block's words run to the next one's.
 ; CHECK-LABEL: .section .hbngbbt
 ; CHECK-NEXT:  .word HBNG_frame
 ; CHECK-NEXT:  .word HBNG_frame_annot
 ; CHECK-NEXT:  .hword 32774
 ; CHECK-NEXT:  .hword 0
-; CHECK-NEXT:  .hword 9
+; CHECK-NEXT:  .p2align 2
 ; CHECK:       .word HBNG_lo12_annot
 ; CHECK-NEXT:  .hword 32784
 ; CHECK-NEXT:  .hword 6
-; CHECK-NEXT:  .hword 13
 ; The object's format: binary.
 ; CHECK:       .section .hbngfmt,"",@progbits
 ; CHECK-NEXT:  .byte 1

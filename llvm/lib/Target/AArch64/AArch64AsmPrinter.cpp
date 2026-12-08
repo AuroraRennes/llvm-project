@@ -1241,8 +1241,10 @@ void AArch64AsmPrinter::emitHBNGBasicBlockTableSection() {
       // resolves them as absolute 32-bit relocations.
       OutStreamer->emitValue(MCSymbolRefExpr::create(Sym, OutContext), 4);
       OutStreamer->emitValue(MCSymbolRefExpr::create(AnnotSym, OutContext), 4);
-      // Instruction count with the waypoint bit, send count, word count and
-      // the instruction index of each send, 16 bits each, padded to 4 bytes.
+      // Instruction count with the waypoint bit, send count and the
+      // instruction index of each send, 16 bits each, padded to 4 bytes. The
+      // block's words run to the next entry's: the annotations are in the
+      // order of the entries.
       if (AnnotationInfo.NumInstrs > hbng::MaxBlockInstrs)
         report_fatal_error("HBNG: block " + Sym->getName() +
                            " too long for the block table");
@@ -1251,7 +1253,6 @@ void AArch64AsmPrinter::emitHBNGBasicBlockTableSection() {
         Count |= hbng::WaypointBit;
       OutStreamer->emitIntValue(Count, 2);
       OutStreamer->emitIntValue(AnnotationInfo.SendIndices.size(), 2);
-      OutStreamer->emitIntValue(AnnotationInfo.Words.size(), 2);
       for (unsigned Idx : AnnotationInfo.SendIndices)
         OutStreamer->emitIntValue(Idx, 2);
       OutStreamer->emitValueToAlignment(Align(hbng::EntryAlign));

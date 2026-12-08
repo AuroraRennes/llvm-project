@@ -23,11 +23,10 @@
 //   - executable code without an entry, other than padding (nop, udf) and the
 //     ranges declared in .hbngskip;
 //   - objects with different annotation formats;
-//   - with text annotations, a word count, or a block's text not ending in
-//     its only END (two blocks' texts under one entry); with binary ones,
-//     words not 4-aligned, a word count other than the block's words, or forms
-//     (.hbngforms) that don't start at the block's first instruction and word
-//     or don't go forward through them.
+//   - with text annotations, a block's text not ending in its only END (two
+//     blocks' texts under one entry); with binary ones, words not 4-aligned,
+//     or forms (.hbngforms) that don't start at the block's first instruction
+//     and word or don't go forward through them.
 // The layout is in llvm/Support/HBNGFormat.h.
 //
 //===----------------------------------------------------------------------===//
@@ -73,7 +72,6 @@ struct Entry {
   uint64_t AnnotEnd; // the next entry's annotations in the linked table
   uint16_t Count;    // without the waypoint bit
   bool Waypoint;
-  uint16_t NumWords;
   uint16_t NumSends;
   ArrayRef<uint8_t> Bytes;
   uint64_t end() const { return Addr + 4 * uint64_t(Count); }
@@ -191,7 +189,6 @@ Error PostLink::readTable(ArrayRef<uint8_t> Data) {
     const uint8_t *P = Data.data() + Off;
     uint16_t Count = endian::read16le(P + hbng::EntryCountOffset);
     uint16_t NumSends = endian::read16le(P + hbng::EntryNumSendsOffset);
-    uint16_t NumWords = endian::read16le(P + hbng::EntryNumWordsOffset);
     size_t Size = hbng::entrySize(NumSends);
     if (Data.size() - Off < Size)
       return createStringError("truncated entry at offset " + Twine(Off) +
@@ -199,7 +196,7 @@ Error PostLink::readTable(ArrayRef<uint8_t> Data) {
     uint64_t Annot = endian::read32le(P + hbng::EntryAnnotOffset);
     Entries.push_back({endian::read32le(P), Annot, Annot,
                        uint16_t(Count & ~hbng::WaypointBit),
-                       (Count & hbng::WaypointBit) != 0, NumWords, NumSends,
+                       (Count & hbng::WaypointBit) != 0, NumSends,
                        Data.slice(Off, Size)});
     Off += Size;
   }
@@ -249,13 +246,6 @@ void PostLink::checkAnnots(const Range &Annot, ArrayRef<uint8_t> AnnotData) {
     if (Binary && (E.Annot % 4 || Text.size() % 4))
       error("block at " + where(E.Addr) + ": " + Twine(Text.size()) +
             " bytes of words at " + hex(E.Annot) + ", not aligned words");
-    else if (Binary && E.NumWords != E.numWords())
-      error("block at " + where(E.Addr) + ": a word count of " +
-            Twine(E.NumWords) + ", " + Twine(E.numWords()) +
-            " words before the next entry's");
-    if (!Binary && E.NumWords)
-      error("block at " + where(E.Addr) +
-            " has a word count with text annotations");
     size_t End = Text.find("\nEND\n");
     if (!Binary && (End == StringRef::npos || End + 5 != Text.size()))
       error("block at " + where(E.Addr) + ": its text at " + hex(E.Annot) +
