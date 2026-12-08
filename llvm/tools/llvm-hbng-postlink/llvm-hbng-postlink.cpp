@@ -7,11 +7,13 @@
 //===----------------------------------------------------------------------===//
 //
 // Runs on a linked AArch64 executable: sorts the block table (.hbngbbt) in
-// place by block address, adds its index (.hbngidx) and the format version
-// and annotation format (.hbnginfo, from the objects' .hbngfmt bytes, which
-// it removes), and fails when the table does not describe the code:
+// place by block address and lays out the annotations (.hbngannot) in the
+// same order, adds the table's index (.hbngidx) and the format version and
+// annotation format (.hbnginfo, from the objects' .hbngfmt bytes, which it
+// removes), and fails when the table does not describe the code:
 //   - an entry outside an executable section, or above 32 bits;
-//   - an annotation address outside .hbngannot;
+//   - annotations outside .hbngannot, not in the order of the linked table
+//     (each block's run to the next entry's), or not covering all of it;
 //   - overlapping entries;
 //   - a waypoint bit that does not match the block's last instruction;
 //   - a block that can continue (no waypoint, or ending in a conditional
@@ -21,9 +23,11 @@
 //   - executable code without an entry, other than padding (nop, udf) and the
 //     ranges declared in .hbngskip;
 //   - objects with different annotation formats;
-//   - with text annotations, a word count; with binary ones, words outside
-//     .hbngannot, or forms (.hbngforms) that don't start at the block's first
-//     instruction and word or don't go forward through them.
+//   - with text annotations, a word count, or a block's text not ending in
+//     its only END (two blocks' texts under one entry); with binary ones,
+//     words not 4-aligned, a word count other than the block's words, or forms
+//     (.hbngforms) that don't start at the block's first instruction and word
+//     or don't go forward through them.
 // The layout is in llvm/Support/HBNGFormat.h.
 //
 //===----------------------------------------------------------------------===//
@@ -65,13 +69,15 @@ namespace {
 
 struct Entry {
   uint64_t Addr;
-  uint64_t Annot;
-  uint16_t Count; // without the waypoint bit
+  uint64_t Annot;    // as linked
+  uint64_t AnnotEnd; // the next entry's annotations in the linked table
+  uint16_t Count;    // without the waypoint bit
   bool Waypoint;
   uint16_t NumWords;
   uint16_t NumSends;
   ArrayRef<uint8_t> Bytes;
   uint64_t end() const { return Addr + 4 * uint64_t(Count); }
+  uint64_t numWords() const { return (AnnotEnd - Annot) / 4; }
 };
 
 struct Range {
@@ -117,7 +123,8 @@ bool isPadding(uint32_t W) { return W == Nop || isUdf(W); }
 class PostLink {
 public:
   PostLink(const ELF64LEObjectFile &Obj) : Obj(Obj), ELF(Obj.getELFFile()) {}
-  Error run(SmallVectorImpl<char> &Table, SmallVectorImpl<char> &Index);
+  Error run(SmallVectorImpl<char> &Table, SmallVectorImpl<char> &Index,
+            SmallVectorImpl<char> &Annots);
   unsigned numErrors() const { return NumErrors; }
   hbng::AnnotFormat format() const { return Format; }
 
@@ -142,7 +149,8 @@ private:
   uint32_t wordAt(uint64_t Addr) const;
   Error readTable(ArrayRef<uint8_t> Data);
   Error readSkips(ArrayRef<uint8_t> Data);
-  void checkWords(const Range &Annot, ArrayRef<uint8_t> AnnotData,
+  void checkAnnots(const Range &Annot, ArrayRef<uint8_t> AnnotData);
+  void checkForms(const Range &Annot, ArrayRef<uint8_t> AnnotData,
                   ArrayRef<uint8_t> Forms);
 };
 
@@ -181,14 +189,15 @@ Error PostLink::readTable(ArrayRef<uint8_t> Data) {
       return createStringError("truncated entry at offset " + Twine(Off) +
                                " of " + hbng::TableSection);
     const uint8_t *P = Data.data() + Off;
-    uint16_t Count = endian::read16le(P + 8);
+    uint16_t Count = endian::read16le(P + hbng::EntryCountOffset);
     uint16_t NumSends = endian::read16le(P + hbng::EntryNumSendsOffset);
     uint16_t NumWords = endian::read16le(P + hbng::EntryNumWordsOffset);
     size_t Size = hbng::entrySize(NumSends);
     if (Data.size() - Off < Size)
       return createStringError("truncated entry at offset " + Twine(Off) +
                                " of " + hbng::TableSection);
-    Entries.push_back({endian::read32le(P), endian::read32le(P + 4),
+    uint64_t Annot = endian::read32le(P + hbng::EntryAnnotOffset);
+    Entries.push_back({endian::read32le(P), Annot, Annot,
                        uint16_t(Count & ~hbng::WaypointBit),
                        (Count & hbng::WaypointBit) != 0, NumWords, NumSends,
                        Data.slice(Off, Size)});
@@ -207,25 +216,61 @@ Error PostLink::readSkips(ArrayRef<uint8_t> Data) {
   return Error::success();
 }
 
-// The words of each block inside .hbngannot, and, with binary annotations,
-// its forms: one record per block, the first form at the block's first
-// instruction and word, the next ones further in the block (a form with no
-// words starts where the next one does).
-void PostLink::checkWords(const Range &Annot, ArrayRef<uint8_t> AnnotData,
-                          ArrayRef<uint8_t> Forms) {
+// The annotations, in the linked table's order (before the sort): each object
+// writes its blocks' annotations in the order of its entries, and the linker
+// concatenates both sections object by object, so each block's run from its
+// address to the next entry's, the last one's to the end of .hbngannot. A
+// block with no binary words has the next one's address. Sets each entry's
+// AnnotEnd.
+void PostLink::checkAnnots(const Range &Annot, ArrayRef<uint8_t> AnnotData) {
   bool Binary = Format == hbng::AnnotFormat::Binary;
-  std::map<uint64_t, const Entry *> ByAddr;
-  for (const Entry &E : Entries) {
-    ByAddr[E.Addr] = &E;
+  for (const Entry &E : Entries)
+    if (E.Annot < Annot.Start || E.Annot > Annot.End ||
+        (!Binary && E.Annot == Annot.End))
+      error("block at " + where(E.Addr) + ": annotations at " + hex(E.Annot) +
+            " outside " + hbng::AnnotSection);
+  if (NumErrors)
+    return;
+  if (!Entries.empty() && Entries.front().Annot != Annot.Start)
+    error("annotations with no entry from " + hex(Annot.Start) + " to " +
+          hex(Entries.front().Annot));
+  for (size_t I = 0; I < Entries.size(); ++I) {
+    Entry &E = Entries[I];
+    E.AnnotEnd = I + 1 < Entries.size() ? Entries[I + 1].Annot : Annot.End;
+    if (E.AnnotEnd < E.Annot) {
+      error("block at " + where(E.Addr) + ": annotations at " + hex(E.Annot) +
+            " after the next entry's, at " + hex(E.AnnotEnd) +
+            ": not in the table's order");
+      E.AnnotEnd = E.Annot;
+      continue;
+    }
+    StringRef Text = toStringRef(
+        AnnotData.slice(E.Annot - Annot.Start, E.AnnotEnd - E.Annot));
+    if (Binary && (E.Annot % 4 || Text.size() % 4))
+      error("block at " + where(E.Addr) + ": " + Twine(Text.size()) +
+            " bytes of words at " + hex(E.Annot) + ", not aligned words");
+    else if (Binary && E.NumWords != E.numWords())
+      error("block at " + where(E.Addr) + ": a word count of " +
+            Twine(E.NumWords) + ", " + Twine(E.numWords()) +
+            " words before the next entry's");
     if (!Binary && E.NumWords)
       error("block at " + where(E.Addr) +
             " has a word count with text annotations");
-    if (Binary && (E.Annot % 4 || E.Annot + 4 * uint64_t(E.NumWords) > Annot.End))
-      error("block at " + where(E.Addr) + ": " + Twine(E.NumWords) +
-            " words at " + hex(E.Annot) + " outside " + hbng::AnnotSection);
+    size_t End = Text.find("\nEND\n");
+    if (!Binary && (End == StringRef::npos || End + 5 != Text.size()))
+      error("block at " + where(E.Addr) + ": its text at " + hex(E.Annot) +
+            " does not end in its only END before the next block's");
   }
-  if (!Binary)
-    return;
+}
+
+// With binary annotations, each block's forms: one record per block, the
+// first form at the block's first instruction and word, the next ones further
+// in the block (a form with no words starts where the next one does).
+void PostLink::checkForms(const Range &Annot, ArrayRef<uint8_t> AnnotData,
+                          ArrayRef<uint8_t> Forms) {
+  std::map<uint64_t, const Entry *> ByAddr;
+  for (const Entry &E : Entries)
+    ByAddr[E.Addr] = &E;
   std::map<uint64_t, bool> Seen;
   size_t Off = 0;
   while (Off < Forms.size()) {
@@ -259,12 +304,11 @@ void PostLink::checkWords(const Range &Annot, ArrayRef<uint8_t> AnnotData,
       unsigned I = endian::read16le(P + 6 + 4 * F);
       unsigned W = endian::read16le(P + 8 + 4 * F);
       Ok = F == 0 ? I == 0 && W == 0
-                  : I > PrevI && I < E.Count && W >= PrevW &&
-                        W <= E.NumWords;
+                  : I > PrevI && I < E.Count && W >= PrevW && W <= E.numWords();
       // A form's first word is not an extension word: those belong to the
       // word before them.
       uint64_t At = E.Annot - Annot.Start + 4 * uint64_t(W);
-      if (Ok && W < E.NumWords && At + 4 <= AnnotData.size() &&
+      if (Ok && W < E.numWords() && At + 4 <= AnnotData.size() &&
           hbng::word::kindOf(endian::read32le(AnnotData.data() + At)) ==
               hbng::word::KindExt) {
         error("block at " + where(Addr) + ": form " + Twine(F) +
@@ -284,8 +328,8 @@ void PostLink::checkWords(const Range &Annot, ArrayRef<uint8_t> AnnotData,
             hbng::FormsSection);
 }
 
-Error PostLink::run(SmallVectorImpl<char> &Table,
-                    SmallVectorImpl<char> &Index) {
+Error PostLink::run(SmallVectorImpl<char> &Table, SmallVectorImpl<char> &Index,
+                    SmallVectorImpl<char> &Annots) {
   if (ELF.getHeader().e_machine != ELF::EM_AARCH64)
     return createStringError("not an AArch64 file");
   if (ELF.getHeader().e_type != ELF::ET_EXEC)
@@ -366,6 +410,10 @@ Error PostLink::run(SmallVectorImpl<char> &Table,
       Symbols.try_emplace(*Addr, *Name);
   }
 
+  checkAnnots(*Annot, AnnotData);
+  if (NumErrors)
+    return Error::success();
+
   // The entries, sorted by address, each inside one executable section.
   llvm::stable_sort(
       Entries, [](const Entry &A, const Entry &B) { return A.Addr < B.Addr; });
@@ -381,16 +429,11 @@ Error PostLink::run(SmallVectorImpl<char> &Table,
     if (E.NumSends > hbng::MaxBlockSends)
       error("block at " + where(E.Addr) + " has " + Twine(E.NumSends) +
             " sends, more than " + Twine(hbng::MaxBlockSends));
-    // A block with no words may point at the end of the binary words.
-    bool AtEnd = Format == hbng::AnnotFormat::Binary && E.NumWords == 0 &&
-                 E.Annot == Annot->End;
-    if (E.Annot < Annot->Start || (E.Annot >= Annot->End && !AtEnd))
-      error("block at " + where(E.Addr) + ": annotations at " + hex(E.Annot) +
-            " outside " + hbng::AnnotSection);
   }
   if (NumErrors)
     return Error::success();
-  checkWords(*Annot, AnnotData, FormsData ? *FormsData : ArrayRef<uint8_t>());
+  if (Format == hbng::AnnotFormat::Binary)
+    checkForms(*Annot, AnnotData, FormsData ? *FormsData : ArrayRef<uint8_t>());
 
   for (size_t I = 0; I < Entries.size(); ++I) {
     const Entry &E = Entries[I];
@@ -464,15 +507,24 @@ Error PostLink::run(SmallVectorImpl<char> &Table,
     Report(C.end());
   }
 
-  // The sorted table and its index.
+  // The sorted table, its index, and the annotations in its order. The words
+  // hold no address of their own (the linker has resolved LO12), so they can
+  // move.
   for (const Entry &E : Entries) {
     char Rec[hbng::IndexRecordSize];
     endian::write32le(Rec, E.Addr);
     endian::write32le(Rec + 4, Table.size());
     Index.append(Rec, Rec + sizeof(Rec));
+    size_t At = Table.size();
     Table.append(E.Bytes.begin(), E.Bytes.end());
+    endian::write32le(Table.data() + At + hbng::EntryAnnotOffset,
+                      Annot->Start + Annots.size());
+    ArrayRef<uint8_t> Text =
+        AnnotData.slice(E.Annot - Annot->Start, E.AnnotEnd - E.Annot);
+    Annots.append(Text.begin(), Text.end());
   }
   assert(Table.size() == TableData->size());
+  assert(Annots.size() == AnnotData.size());
   return Error::success();
 }
 
@@ -501,9 +553,9 @@ int main(int argc, char **argv) {
   if (!Obj)
     fail(createStringError("not a 64-bit little-endian ELF file"));
 
-  SmallVector<char, 0> Table, Index;
+  SmallVector<char, 0> Table, Index, Annots;
   PostLink P(*Obj);
-  if (Error E = P.run(Table, Index))
+  if (Error E = P.run(Table, Index, Annots))
     fail(std::move(E));
   if (P.numErrors()) {
     WithColor::error(errs(), "llvm-hbng-postlink")
@@ -523,6 +575,8 @@ int main(int argc, char **argv) {
   };
   Config.UpdateSection.emplace_back(hbng::TableSection,
                                     Buffer(Table, hbng::TableSection));
+  Config.UpdateSection.emplace_back(hbng::AnnotSection,
+                                    Buffer(Annots, hbng::AnnotSection));
   Config.AddSection.emplace_back(hbng::IndexSection,
                                  Buffer(Index, hbng::IndexSection));
   Config.AddSection.emplace_back(hbng::InfoSection,

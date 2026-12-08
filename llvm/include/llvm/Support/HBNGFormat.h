@@ -23,6 +23,11 @@
 //                                  order (twice for an stp)
 //   padding to 4 bytes
 //
+// Each object writes its annotations in the order of its entries, so the
+// linked table and .hbngannot are in the same order, and a block's annotations
+// run from its AnnotAddr to the next entry's (the last one's to the end of
+// .hbngannot); the post-link step sorts both by block address.
+//
 // An index record: uint32_t BlockAddr; uint32_t EntryOffset (from the start of
 // the sorted .hbngbbt). Records are sorted by address.
 //
@@ -69,6 +74,8 @@ constexpr unsigned EntryAlign = 4;
 /// The fixed part of an entry: two addresses, the count, the send count and
 /// the word count.
 constexpr unsigned EntryHeaderSize = 14;
+constexpr unsigned EntryAnnotOffset = 4;
+constexpr unsigned EntryCountOffset = 8;
 constexpr unsigned EntryNumSendsOffset = 10;
 constexpr unsigned EntryNumWordsOffset = 12;
 constexpr unsigned SendIndexSize = 2;

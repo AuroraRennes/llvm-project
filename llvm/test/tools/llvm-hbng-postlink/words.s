@@ -1,7 +1,8 @@
 # REQUIRES: aarch64-registered-target, ld.lld
 ## llvm-hbng-postlink with binary annotations: the objects' .hbngfmt bytes give
-## .hbnginfo's format and are removed; each block's words lie in .hbngannot,
-## and its forms in .hbngforms start at its first instruction and word and go
+## .hbnginfo's format and are removed; each block's words run to the next
+## entry's in the linked table, are moved into the sorted table's order, and
+## its forms in .hbngforms start at its first instruction and word and go
 ## forward. A block with no words may point at the end of .hbngannot.
 
 # RUN: echo 'SECTIONS { . = 0x10000; .text : { *(.text) } . = 0x20000; \
@@ -10,8 +11,15 @@
 # RUN: llvm-mc -filetype=obj -triple=aarch64 %s -o %t.o
 # RUN: ld.lld -T %t.lds %t.o -o %t
 # RUN: llvm-hbng-postlink %t -o %t.out
-# RUN: llvm-readobj -x .hbnginfo %t.out | FileCheck %s
+# RUN: llvm-readobj -x .hbngannot -x .hbngbbt -x .hbnginfo %t.out | FileCheck %s
 # RUN: llvm-readelf -S %t.out | FileCheck %s --check-prefix=SECTIONS
+## f's word, then g's two, then h at the end.
+# CHECK:      Hex dump of section '.hbngannot':
+# CHECK-NEXT: 0x00020000 00f07d01 00600020 00000000
+# CHECK:      Hex dump of section '.hbngbbt':
+# CHECK-NEXT: 0x0002000c 00000100 00000200 02800000 01000000
+# CHECK-NEXT: 0x0002001c 08000100 04000200 02800100 02000000
+# CHECK-NEXT: 0x0002002c 10000100 0c000200 01800000 00000000
 ## Version 2, binary annotations.
 # CHECK:      Hex dump of section '.hbnginfo':
 # CHECK-NEXT: 0x00000000 02000100
@@ -30,10 +38,22 @@
 # RUN: not llvm-hbng-postlink %t.textwords -o /dev/null 2>&1 | FileCheck %s --check-prefix=TEXTWORDS
 # TEXTWORDS: error: {{.*}}: block at 0x00010000 (f) has a word count with text annotations
 
+## A word count other than the block's words.
+# RUN: llvm-mc -filetype=obj -triple=aarch64 --defsym WORDCOUNT=1 %s -o %t.wordcount.o
+# RUN: ld.lld -T %t.lds %t.wordcount.o -o %t.wordcount
+# RUN: not llvm-hbng-postlink %t.wordcount -o /dev/null 2>&1 | FileCheck %s --check-prefix=WORDCOUNT
+# WORDCOUNT: error: {{.*}}: block at 0x00010008 (g): a word count of 3, 2 words before the next entry's
+
+## A block with no words past the end of .hbngannot, and words not whole.
 # RUN: llvm-mc -filetype=obj -triple=aarch64 --defsym OUTSIDE=1 %s -o %t.outside.o
 # RUN: ld.lld -T %t.lds %t.outside.o -o %t.outside
 # RUN: not llvm-hbng-postlink %t.outside -o /dev/null 2>&1 | FileCheck %s --check-prefix=OUTSIDE
-# OUTSIDE: error: {{.*}}: block at 0x00010008 (g): 2 words at 0x20004 outside .hbngannot
+# OUTSIDE: error: {{.*}}: block at 0x00010010 (h): annotations at 0x20010 outside .hbngannot
+
+# RUN: llvm-mc -filetype=obj -triple=aarch64 --defsym HALF=1 %s -o %t.half.o
+# RUN: ld.lld -T %t.lds %t.half.o -o %t.half
+# RUN: not llvm-hbng-postlink %t.half -o /dev/null 2>&1 | FileCheck %s --check-prefix=HALF
+# HALF: error: {{.*}}: block at 0x00010008 (g): 10 bytes of words at 0x20000, not aligned words
 
 # RUN: llvm-mc -filetype=obj -triple=aarch64 --defsym NORECORD=1 %s -o %t.norecord.o
 # RUN: ld.lld -T %t.lds %t.norecord.o -o %t.norecord
@@ -139,31 +159,42 @@ g:
 h:
   ret
 
+## The words and the entries in the same order, g's then f's then h's (none),
+## which the step moves into the order of the code.
 .section .hbngannot,"a",@progbits
 .balign 4
-fa:
-  .word 0x017df000      // X1 <- Z | Z
 ga:
   .word 0x20006000      // X0 <- M[S0 .. +8]
-.ifndef OUTSIDE
 .ifdef EXTFORM
   .word 0xe8000010      // OFFSET 16
 .else
   .word 0x00000000      // X0 <- X0 | X0
 .endif
+.ifdef HALF
+  .hword 0
 .endif
+fa:
+  .word 0x017df000      // X1 <- Z | Z
 ha:
 
 .section .hbngfmt,"",@progbits
   .byte 1
 
-  entry f, fa, 2, 1, 1
 .ifdef MANYSENDS
   entry g, ga, 2, 1, 2, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
 .else
+.ifdef WORDCOUNT
+  entry g, ga, 2, 1, 3, 0
+.else
   entry g, ga, 2, 1, 2, 0
 .endif
+.endif
+  entry f, fa, 2, 1, 1
+.ifdef OUTSIDE
+  entry h, ha + 4, 1, 1, 0
+.else
   entry h, ha, 1, 1, 0
+.endif
   forms h, 0,0
 .ifdef BACKWARD
   forms f, 1,0, 0,1
