@@ -20,6 +20,9 @@
 //     branch, a call or an isb) not followed by the next entry, directly or
 //     after nops (alignment padding, executed with no effect), or by a udf
 //     (a call or system call that does not return: reaching it would trap);
+//   - a block ending in a call or an isb followed by nops: execution comes
+//     back to the next address through a traced branch, which must land on
+//     an entry;
 //   - executable code without an entry, other than padding (nop, udf) and the
 //     ranges declared in .hbngskip;
 //   - objects with different annotation formats;
@@ -90,13 +93,14 @@ struct CodeSection {
 };
 
 // What a block's last instruction does to the trace and to the control flow.
-enum class Ending { None, Continues, Stops };
+enum class Ending { None, Continues, Returns, Stops };
 
 // Word masks: a waypoint is a branch, call, return or isb. Conditional
-// branches, calls and isb can continue to the next instruction.
+// branches can continue to the next instruction; calls and isb come back to
+// it through a traced branch.
 Ending classify(uint32_t W) {
   if ((W & 0x7c000000) == 0x14000000) // b, bl
-    return (W >> 31) ? Ending::Continues : Ending::Stops;
+    return (W >> 31) ? Ending::Returns : Ending::Stops;
   if ((W & 0xff000000) == 0x54000000) // b.cond, bc.cond
     return Ending::Continues;
   if ((W & 0x7e000000) == 0x34000000) // cbz, cbnz
@@ -104,9 +108,9 @@ Ending classify(uint32_t W) {
   if ((W & 0x7e000000) == 0x36000000) // tbz, tbnz
     return Ending::Continues;
   if ((W & 0xfe000000) == 0xd6000000) // br, blr, ret and their pauth forms
-    return ((W >> 21) & 7) == 1 ? Ending::Continues : Ending::Stops;
+    return ((W >> 21) & 7) == 1 ? Ending::Returns : Ending::Stops;
   if ((W & 0xfffff0ff) == 0xd50330df) // isb
-    return Ending::Continues;
+    return Ending::Returns;
   return Ending::None;
 }
 
@@ -453,6 +457,9 @@ Error PostLink::run(SmallVectorImpl<char> &Table, SmallVectorImpl<char> &Index,
       error("block at " + where(E.Addr) +
             " can continue but is not followed by an entry at " +
             where(E.end()));
+    else if (End == Ending::Returns && !Trap && Next->Addr != E.end())
+      error("block at " + where(E.Addr) + " comes back to nops at " +
+            where(E.end()) + ", not to the entry at " + where(Next->Addr));
   }
 
   // Coverage: every word of code is in an entry, in a skipped range, or

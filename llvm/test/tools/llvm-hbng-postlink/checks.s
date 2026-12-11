@@ -93,6 +93,13 @@
 # CONTINUE: error: {{.*}}: block at 0x0001001c (f+0x10) can continue but is not followed by an entry at 0x00010028 (call)
 # CONTINUE: error: {{.*}}: code without an entry from 0x00010028 (call) to 0x1002c
 
+## A call comes back to the next address through a traced branch: nops there
+## are not skipped.
+# RUN: llvm-mc -filetype=obj -triple=aarch64 --defsym RETURN=1 %s -o %t.return.o
+# RUN: ld.lld -T %t.lds %t.return.o -o %t.return
+# RUN: not llvm-hbng-postlink %t.return -o /dev/null 2>&1 | FileCheck %s --check-prefix=RETURN
+# RETURN: error: {{.*}}: block at 0x00010028 (call) comes back to nops at 0x0001002c (call+0x4), not to the entry at 0x00010034 (noreturn)
+
 # RUN: llvm-mc -filetype=obj -triple=aarch64 --defsym UNCOVERED=1 %s -o %t.uncovered.o
 # RUN: ld.lld -T %t.lds %t.uncovered.o -o %t.uncovered
 # RUN: not llvm-hbng-postlink %t.uncovered -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNCOVERED
@@ -153,6 +160,10 @@ f:
 .type call,%function
 call:
   bl g
+.ifdef RETURN
+  nop
+  nop
+.endif
 .type noreturn,%function
 noreturn:
   bl stop
