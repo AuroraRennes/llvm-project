@@ -2,6 +2,7 @@
 ; block: its label follows the alignment, at the address a branch lands on,
 ; so that the block's first group is its first instruction.
 ; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-annot-format=text -O2 -align-loops=16 < %s | FileCheck %s
+; RUN: llc -mtriple=aarch64-linux-musl -mattr=+reserve-x18 -hbng -hbng-annot-format=text -O2 -align-loops=16 < %s | FileCheck %s --check-prefix=CALL
 
 ; CHECK-LABEL: HBNG_loop:
 ; CHECK-NEXT:    mov x8, xzr
@@ -22,6 +23,31 @@ entry:
   br label %loop
 loop:
   %i = phi i64 [ 0, %entry ], [ %i.next, %loop ]
+  %a = getelementptr i64, ptr %p, i64 %i
+  store i64 %i, ptr %a
+  %i.next = add i64 %i, 1
+  %c = icmp ult i64 %i.next, %n
+  br i1 %c, label %loop, label %exit
+exit:
+  ret void
+}
+
+; A block a call falls through to keeps no alignment: the call comes back to
+; the next address through a traced branch, which must land on a block, not
+; on its padding.
+; CALL-LABEL: HBNG_call_loop:
+; CALL:         bl g
+; CALL-NEXT:  .LBB1_1:
+; CALL:       HBNG_call_loop_n_1:
+
+declare i64 @g()
+
+define void @call_loop(ptr %p, i64 %n) {
+entry:
+  %s = call i64 @g()
+  br label %loop
+loop:
+  %i = phi i64 [ %s, %entry ], [ %i.next, %loop ]
   %a = getelementptr i64, ptr %p, i64 %i
   store i64 %i, ptr %a
   %i.next = add i64 %i, 1

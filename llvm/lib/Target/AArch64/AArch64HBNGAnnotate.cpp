@@ -320,6 +320,24 @@ static bool isWaypoint(MachineInstr &MI) {
   return MI.isBranch() || MI.isReturn() || MI.isCall() || isISB(MI);
 }
 
+// A call or an isb comes back to the next address through a traced branch,
+// which must land on a block: a block it falls through to keeps no alignment,
+// whose padding would come first.
+static void dropAlignmentAfterReturns(MachineFunction &MF) {
+  for (MachineBasicBlock &MBB : MF) {
+    MachineBasicBlock *Prev = MBB.getPrevNode();
+    if (MBB.getAlignment() == Align(1) || !Prev || !Prev->isSuccessor(&MBB))
+      continue;
+    for (MachineInstr &MI : llvm::reverse(Prev->instrs())) {
+      if (MI.isMetaInstruction())
+        continue;
+      if (MI.isCall() || isISB(MI))
+        MBB.setAlignment(Align(1));
+      break;
+    }
+  }
+}
+
 //===----------------------------------------------------------------------===//
 // The annotation language
 //
@@ -1866,6 +1884,7 @@ bool AArch64HBNGAnnotate::runOnMachineFunction(MachineFunction &MF) {
     AArch64FunctionInfo *FI = MF.getInfo<AArch64FunctionInfo>();
 
     LLVM_DEBUG(dbgs() << "func: " << MF.getName() << "\n");
+    dropAlignmentAfterReturns(MF);
     // Each block's groups, one per instruction, with the block's index in
     // BBAnnotationInfos. Nothing is printed before the whole function is
     // built, so that later steps can work across its blocks.
